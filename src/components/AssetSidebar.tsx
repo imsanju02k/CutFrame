@@ -12,6 +12,7 @@ import {
   SlidersHorizontal,
   SmilePlus,
   Square,
+  Trash2,
   Type,
   Upload,
   Wand2,
@@ -50,6 +51,8 @@ interface AssetSidebarProps {
   playhead: number;
   onUploadMedia: (files: FileList | null) => Promise<void>;
   onAddClipFromAsset: (asset: MediaAsset) => void;
+  onDeleteAsset: (assetId: string) => void;
+  onClearCustomAssets: () => void;
   onAddAudioAssetAndClip: (
     blob: Blob,
     name: string,
@@ -94,6 +97,8 @@ export default function AssetSidebar({
   playhead,
   onUploadMedia,
   onAddClipFromAsset,
+  onDeleteAsset,
+  onClearCustomAssets,
   onAddAudioAssetAndClip,
   onAddText,
   onReplaceCaptions,
@@ -111,6 +116,7 @@ export default function AssetSidebar({
   const stickerInputRef = useRef<HTMLInputElement>(null);
   const [stickerFilter, setStickerFilter] = useState<"all" | "cta" | "meme">("all");
   const [isDraggingMedia, setIsDraggingMedia] = useState(false);
+  const [confirmClearMedia, setConfirmClearMedia] = useState(false);
 
   // Audio / Voiceover state
   const [generatingMusicId, setGeneratingMusicId] = useState<string | null>(null);
@@ -626,9 +632,41 @@ export default function AssetSidebar({
                   <span className="text-[11px] font-medium text-[#94A3B8]">
                     Clips & Backdrop Assets
                   </span>
-                  <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
-                    {visualAssets.length}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {project.customAssets.length > 0 && (
+                      confirmClearMedia ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            onClick={() => {
+                              onClearCustomAssets();
+                              setConfirmClearMedia(false);
+                            }}
+                            className="text-[10px] font-bold text-[#FECACA] bg-[#7F1D1D] hover:bg-[#991B1B] px-1.5 py-0.5 rounded"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            onClick={() => setConfirmClearMedia(false)}
+                            className="text-[10px] text-[#94A3B8] hover:text-white px-1 py-0.5"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          onClick={() => setConfirmClearMedia(true)}
+                          className="text-[10px] font-medium text-[#94A3B8] hover:text-[#F87171] transition-colors flex items-center gap-1"
+                          title="Delete all uploaded media from library"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Clear Uploads
+                        </button>
+                      )
+                    )}
+                    <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                      {visualAssets.length}
+                    </span>
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2.5">
                   {visualAssets.map((asset) => (
@@ -664,10 +702,36 @@ export default function AssetSidebar({
                             <Film className="w-5 h-5" />
                           </div>
                         )}
+                        {asset.source !== "builtin" && (
+                          <button
+                            draggable={false}
+                            onDragStart={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteAsset(asset.id);
+                            }}
+                            className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-[#0F1218]/90 border border-[#334155] text-[#CBD5E1] hover:text-[#FECACA] hover:bg-[#7F1D1D] hover:border-[#DC2626] flex items-center justify-center shadow opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all"
+                            title={`Delete "${asset.name}" from Media Library`}
+                            aria-label={`Delete ${asset.name}`}
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
                         <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1">
                           {asset.kind === "video" && asset.source === "local" && (
                             <button
-                              onClick={() => onOpenConverter(asset.id)}
+                              draggable={false}
+                              onDragStart={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenConverter(asset.id);
+                              }}
                               className="w-6 h-6 rounded-md bg-[#0F1218]/90 border border-[#334155] text-[#CBD5E1] hover:text-[#2DD4BF] hover:border-[#14B8A6] flex items-center justify-center shadow transition-colors"
                               title="Convert to MP4 / WebM / WAV"
                             >
@@ -675,7 +739,15 @@ export default function AssetSidebar({
                             </button>
                           )}
                           <button
-                            onClick={() => onAddClipFromAsset(asset)}
+                            draggable={false}
+                            onDragStart={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onAddClipFromAsset(asset);
+                            }}
                             className="w-6 h-6 rounded-md bg-[#14B8A6] text-[#041412] flex items-center justify-center shadow opacity-90 group-hover:opacity-100 hover:bg-[#2DD4BF] transition-all"
                             title="Add to timeline"
                           >

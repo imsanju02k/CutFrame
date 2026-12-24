@@ -28,6 +28,7 @@ import {
   INDEXEDDB_PERSIST_LIMIT_BYTES,
   MAX_MEDIA_FILE_BYTES,
   classifyMediaFile,
+  deleteMediaBlob,
   formatBytes,
   getMediaStorageUsage,
   loadActiveProjectId,
@@ -687,6 +688,149 @@ export default function App() {
     notify(`Added "${asset.name}" to timeline`);
   };
 
+  const cleanupAssetRuntime = (asset: MediaAsset) => {
+    if (asset.blobKey) {
+      deleteMediaBlob(asset.blobKey)
+        .then(() => refreshStorageStats())
+        .catch(() => {});
+    }
+    const objUrl = blobUrls[asset.id];
+    if (objUrl && objUrl.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(objUrl);
+      } catch {
+        // ignore
+      }
+    }
+    const cachedVid = mediaCacheRef.current.videos.get(asset.id);
+    if (cachedVid) {
+      try {
+        cachedVid.pause();
+        cachedVid.removeAttribute("src");
+        cachedVid.load();
+      } catch {
+        // ignore
+      }
+      mediaCacheRef.current.videos.delete(asset.id);
+    }
+    videoGraphRef.current.delete(asset.id);
+    mediaCacheRef.current.images.delete(asset.id);
+  };
+
+  const handleDeleteAsset = (assetId: string) => {
+    const asset = project.customAssets.find((a) => a.id === assetId);
+    if (!asset) return;
+
+    const removedClipIds = new Set(
+      project.clips.filter((c) => c.assetId === assetId).map((c) => c.id)
+    );
+    const removedAudioIds = new Set(
+      project.audioClips.filter((c) => c.assetId === assetId).map((c) => c.id)
+    );
+    const removedStickerIds = new Set(
+      (project.stickers || []).filter((s) => s.assetId === assetId).map((s) => s.id)
+    );
+
+    cleanupAssetRuntime(asset);
+    setBlobUrls((prev) => {
+      if (!(assetId in prev)) return prev;
+      const next = { ...prev };
+      delete next[assetId];
+      return next;
+    });
+
+    // Pause and dispose any audio elements tied to removed audio clips
+    removedAudioIds.forEach((cid) => {
+      const el = audioElsRef.current.get(cid);
+      if (el) {
+        try {
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
+        } catch {
+          // ignore
+        }
+        audioElsRef.current.delete(cid);
+      }
+      audioGraphRef.current.delete(cid);
+    });
+
+    mutateProject((p) => ({
+      ...p,
+      customAssets: p.customAssets.filter((a) => a.id !== assetId),
+      clips: p.clips
+        .filter((c) => c.assetId !== assetId)
+        .map((c) =>
+          c.chromaKey.bgAssetId === assetId
+            ? { ...c, chromaKey: { ...c.chromaKey, bgAssetId: null } }
+            : c
+        ),
+      audioClips: p.audioClips.filter((c) => c.assetId !== assetId),
+      stickers: (p.stickers || []).filter((s) => s.assetId !== assetId),
+    }));
+
+    if (
+      (selected?.type === "clip" && removedClipIds.has(selected.id)) ||
+      (selected?.type === "audio" && removedAudioIds.has(selected.id)) ||
+      (selected?.type === "sticker" && removedStickerIds.has(selected.id))
+    ) {
+      setSelected(null);
+    }
+
+    const usedCount =
+      removedClipIds.size + removedAudioIds.size + removedStickerIds.size;
+    notify(
+      usedCount > 0
+        ? `Deleted "${asset.name}" and ${usedCount} linked timeline item${usedCount > 1 ? "s" : ""}`
+        : `Deleted "${asset.name}" from Media Library`
+    );
+  };
+
+  const handleClearCustomAssets = () => {
+    const customList = [...project.customAssets];
+    if (customList.length === 0) return;
+    const ids = new Set(customList.map((a) => a.id));
+
+    customList.forEach(cleanupAssetRuntime);
+    setBlobUrls((prev) => {
+      const next = { ...prev };
+      ids.forEach((id) => delete next[id]);
+      return next;
+    });
+
+    project.audioClips.forEach((c) => {
+      if (!ids.has(c.assetId)) return;
+      const el = audioElsRef.current.get(c.id);
+      if (el) {
+        try {
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
+        } catch {
+          // ignore
+        }
+        audioElsRef.current.delete(c.id);
+      }
+      audioGraphRef.current.delete(c.id);
+    });
+
+    mutateProject((p) => ({
+      ...p,
+      customAssets: [],
+      clips: p.clips
+        .filter((c) => !ids.has(c.assetId))
+        .map((c) =>
+          c.chromaKey.bgAssetId && ids.has(c.chromaKey.bgAssetId)
+            ? { ...c, chromaKey: { ...c.chromaKey, bgAssetId: null } }
+            : c
+        ),
+      audioClips: p.audioClips.filter((c) => !ids.has(c.assetId)),
+      stickers: (p.stickers || []).filter((s) => !s.assetId || !ids.has(s.assetId)),
+    }));
+    setSelected(null);
+    notify(`Cleared ${customList.length} uploaded file${customList.length > 1 ? "s" : ""} from Media Library`);
+  };
+
   const handleAddAudioAssetAndClip = async (
     blob: Blob,
     name: string,
@@ -1326,6 +1470,8 @@ export default function App() {
               playhead={currentTime}
               onUploadMedia={handleUploadMedia}
               onAddClipFromAsset={handleAddClipFromAsset}
+              onDeleteAsset={handleDeleteAsset}
+              onClearCustomAssets={handleClearCustomAssets}
               onAddAudioAssetAndClip={handleAddAudioAssetAndClip}
               onAddText={handleAddText}
               onReplaceCaptions={handleReplaceCaptions}
