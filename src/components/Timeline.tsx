@@ -86,45 +86,94 @@ export default function Timeline({
   onUpdateSticker,
 }: TimelineProps) {
   const [pxPerSec, setPxPerSec] = useState(68);
+  const [autoFit, setAutoFit] = useState(true);
+  const [liveDragEnd, setLiveDragEnd] = useState(0);
   const [draggingClipId, setDraggingClipId] = useState<string | null>(null);
   const [dropInsertIdx, setDropInsertIdx] = useState<number | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(920);
   const trackAreaRef = useRef<HTMLDivElement>(null);
-  const lastAutoFitRef = useRef<number>(0);
 
-  const { slots } = computeTimelineLayout(project.clips);
-  const displayDuration = Math.max(totalDuration + 4, 16);
+  const { slots, totalDuration: videoEnd } = computeTimelineLayout(project.clips);
+  const stickerEnd = (project.stickers || []).reduce(
+    (max, s) => Math.max(max, s.startTime + s.duration),
+    0
+  );
+  const textEnd = project.texts.reduce(
+    (max, t) => Math.max(max, t.startTime + t.duration),
+    0
+  );
+  const audioEnd = project.audioClips.reduce(
+    (max, a) => Math.max(max, a.startTime + Math.max(0.2, a.trimEnd - a.trimStart)),
+    0
+  );
+  const contentEnd = Math.max(totalDuration, videoEnd, stickerEnd, textEnd, audioEnd, 1);
+  const headroom = Math.max(4, Math.min(180, contentEnd * 0.08));
+  const displayDuration = Math.max(contentEnd + headroom, liveDragEnd + 3, 10);
 
-  // Auto-fit timeline when a long video (e.g., 25+ min WebM) is imported so it doesn't stretch to 100,000px
+  // Track scrollable track viewport width so auto-fit adapts on window resize
   useEffect(() => {
-    if (totalDuration > 90 && Math.abs(totalDuration - lastAutoFitRef.current) > 30) {
-      lastAutoFitRef.current = totalDuration;
-      const viewW = trackAreaRef.current?.clientWidth || 920;
-      const fit = Math.max(0.4, Math.min(68, (viewW - 40) / Math.max(totalDuration, 1)));
-      setPxPerSec(Number(fit.toFixed(2)));
+    const el = trackAreaRef.current;
+    if (!el) return;
+    const measure = () => {
+      if (el.clientWidth > 0) setViewportWidth(el.clientWidth);
+    };
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
     }
-  }, [totalDuration]);
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, []);
+
+  // Dynamically stretch/scale the timeline bar to match video + GIF/caption/audio length
+  useEffect(() => {
+    if (!autoFit || liveDragEnd > 0) return;
+    const usable = Math.max(320, viewportWidth - 28);
+    const fit = Math.max(0.2, Math.min(180, usable / Math.max(displayDuration, 1)));
+    setPxPerSec(Number(fit.toFixed(2)));
+  }, [autoFit, viewportWidth, displayDuration, liveDragEnd]);
 
   const fitTimeline = () => {
-    const viewW = trackAreaRef.current?.clientWidth || 920;
-    const fit = Math.max(0.4, Math.min(140, (viewW - 40) / Math.max(displayDuration, 1)));
+    setAutoFit(true);
+    const el = trackAreaRef.current;
+    if (el) el.scrollLeft = 0;
+    const usable = Math.max(320, (el?.clientWidth || viewportWidth) - 28);
+    const fit = Math.max(0.2, Math.min(180, usable / Math.max(displayDuration, 1)));
     setPxPerSec(Number(fit.toFixed(2)));
   };
 
-  const trackWidth = Math.max(920, Math.round(displayDuration * pxPerSec));
+  const trackWidth = Math.max(viewportWidth, Math.round(displayDuration * pxPerSec));
+
+  const autoScrollNearEdge = (clientX: number) => {
+    const el = trackAreaRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const edgeZone = 38;
+    if (clientX > rect.right - edgeZone) {
+      el.scrollLeft += 18;
+    } else if (clientX < rect.left + edgeZone) {
+      el.scrollLeft = Math.max(0, el.scrollLeft - 18);
+    }
+  };
 
   const seekFromClientX = (clientX: number) => {
     const el = trackAreaRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const x = clientX - rect.left + el.scrollLeft;
-    const t = Math.max(0, Math.min(totalDuration + 2, x / pxPerSec));
+    const t = Math.max(0, Math.min(contentEnd, x / Math.max(0.1, pxPerSec)));
     onSeek(t);
   };
 
   const startScrub = (e: React.PointerEvent) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     seekFromClientX(e.clientX);
-    const onMove = (ev: PointerEvent) => seekFromClientX(ev.clientX);
+    const onMove = (ev: PointerEvent) => {
+      autoScrollNearEdge(ev.clientX);
+      seekFromClientX(ev.clientX);
+    };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
@@ -175,13 +224,23 @@ export default function Timeline({
   const startDragText = (e: React.PointerEvent, txt: TextOverlay) => {
     e.stopPropagation();
     onSelect({ type: "text", id: txt.id });
+    onBeforeTrim?.();
+    const el = trackAreaRef.current;
+    const startScroll = el?.scrollLeft || 0;
+    const dragPx = Math.max(0.2, pxPerSec);
     const startX = e.clientX;
     const origStart = txt.startTime;
+    const dur = txt.duration;
     const onMove = (ev: PointerEvent) => {
-      const dt = (ev.clientX - startX) / pxPerSec;
-      onUpdateText(txt.id, { startTime: Math.max(0, Number((origStart + dt).toFixed(2))) });
+      autoScrollNearEdge(ev.clientX);
+      const scrollDelta = (el?.scrollLeft || 0) - startScroll;
+      const dt = (ev.clientX - startX + scrollDelta) / dragPx;
+      const nextStart = Math.max(0, Number((origStart + dt).toFixed(2)));
+      onUpdateText(txt.id, { startTime: nextStart });
+      setLiveDragEnd(nextStart + dur);
     };
     const onUp = () => {
+      setLiveDragEnd(0);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -192,13 +251,23 @@ export default function Timeline({
   const startDragAudio = (e: React.PointerEvent, clip: AudioClip) => {
     e.stopPropagation();
     onSelect({ type: "audio", id: clip.id });
+    onBeforeTrim?.();
+    const el = trackAreaRef.current;
+    const startScroll = el?.scrollLeft || 0;
+    const dragPx = Math.max(0.2, pxPerSec);
     const startX = e.clientX;
     const origStart = clip.startTime;
+    const dur = Math.max(0.4, clip.trimEnd - clip.trimStart);
     const onMove = (ev: PointerEvent) => {
-      const dt = (ev.clientX - startX) / pxPerSec;
-      onUpdateAudio(clip.id, { startTime: Math.max(0, Number((origStart + dt).toFixed(2))) });
+      autoScrollNearEdge(ev.clientX);
+      const scrollDelta = (el?.scrollLeft || 0) - startScroll;
+      const dt = (ev.clientX - startX + scrollDelta) / dragPx;
+      const nextStart = Math.max(0, Number((origStart + dt).toFixed(2)));
+      onUpdateAudio(clip.id, { startTime: nextStart });
+      setLiveDragEnd(nextStart + dur);
     };
     const onUp = () => {
+      setLiveDragEnd(0);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -209,13 +278,23 @@ export default function Timeline({
   const startDragSticker = (e: React.PointerEvent, stk: StickerOverlay) => {
     e.stopPropagation();
     onSelect({ type: "sticker", id: stk.id });
+    onBeforeTrim?.();
+    const el = trackAreaRef.current;
+    const startScroll = el?.scrollLeft || 0;
+    const dragPx = Math.max(0.2, pxPerSec);
     const startX = e.clientX;
     const origStart = stk.startTime;
+    const dur = stk.duration;
     const onMove = (ev: PointerEvent) => {
-      const dt = (ev.clientX - startX) / pxPerSec;
-      onUpdateSticker(stk.id, { startTime: Math.max(0, Number((origStart + dt).toFixed(2))) });
+      autoScrollNearEdge(ev.clientX);
+      const scrollDelta = (el?.scrollLeft || 0) - startScroll;
+      const dt = (ev.clientX - startX + scrollDelta) / dragPx;
+      const nextStart = Math.max(0, Number((origStart + dt).toFixed(2)));
+      onUpdateSticker(stk.id, { startTime: nextStart });
+      setLiveDragEnd(nextStart + dur);
     };
     const onUp = () => {
+      setLiveDragEnd(0);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -230,13 +309,19 @@ export default function Timeline({
   ) => {
     e.stopPropagation();
     onSelect({ type: "sticker", id: stk.id });
+    onBeforeTrim?.();
+    const el = trackAreaRef.current;
+    const startScroll = el?.scrollLeft || 0;
+    const dragPx = Math.max(0.2, pxPerSec);
     const startX = e.clientX;
     const origStart = stk.startTime;
     const origDur = stk.duration;
     const origEnd = origStart + origDur;
 
     const onMove = (ev: PointerEvent) => {
-      const dt = (ev.clientX - startX) / pxPerSec;
+      autoScrollNearEdge(ev.clientX);
+      const scrollDelta = (el?.scrollLeft || 0) - startScroll;
+      const dt = (ev.clientX - startX + scrollDelta) / dragPx;
       if (side === "left") {
         const nextStart = Math.max(0, Math.min(origEnd - 0.4, origStart + dt));
         onUpdateSticker(stk.id, {
@@ -245,12 +330,15 @@ export default function Timeline({
         });
       } else {
         const nextDur = Math.max(0.4, origDur + dt);
+        const rounded = Number(nextDur.toFixed(2));
         onUpdateSticker(stk.id, {
-          duration: Number(nextDur.toFixed(2)),
+          duration: rounded,
         });
+        setLiveDragEnd(origStart + rounded);
       }
     };
     const onUp = () => {
+      setLiveDragEnd(0);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -265,13 +353,19 @@ export default function Timeline({
   ) => {
     e.stopPropagation();
     onSelect({ type: "text", id: txt.id });
+    onBeforeTrim?.();
+    const el = trackAreaRef.current;
+    const startScroll = el?.scrollLeft || 0;
+    const dragPx = Math.max(0.2, pxPerSec);
     const startX = e.clientX;
     const origStart = txt.startTime;
     const origDur = txt.duration;
     const origEnd = origStart + origDur;
 
     const onMove = (ev: PointerEvent) => {
-      const dt = (ev.clientX - startX) / pxPerSec;
+      autoScrollNearEdge(ev.clientX);
+      const scrollDelta = (el?.scrollLeft || 0) - startScroll;
+      const dt = (ev.clientX - startX + scrollDelta) / dragPx;
       if (side === "left") {
         const nextStart = Math.max(0, Math.min(origEnd - 0.4, origStart + dt));
         onUpdateText(txt.id, {
@@ -280,12 +374,15 @@ export default function Timeline({
         });
       } else {
         const nextDur = Math.max(0.4, origDur + dt);
+        const rounded = Number(nextDur.toFixed(2));
         onUpdateText(txt.id, {
-          duration: Number(nextDur.toFixed(2)),
+          duration: rounded,
         });
+        setLiveDragEnd(origStart + rounded);
       }
     };
     const onUp = () => {
+      setLiveDragEnd(0);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -358,17 +455,30 @@ export default function Timeline({
           </button>
         </div>
 
-        {/* Zoom Controls */}
+        {/* Dynamic Length Badge & Zoom Controls */}
         <div className="flex items-center gap-2">
+          <span
+            className="hidden sm:inline font-mono tabular-nums text-[10px] text-[#94A3B8] px-2 py-0.5 rounded bg-[#0D0E12] border border-[#242833]"
+            title="Timeline auto-expands to match your video, GIFs, captions, and audio"
+          >
+            Total {formatDurationShort(contentEnd)}
+          </span>
           <button
             onClick={fitTimeline}
-            className="px-2 py-0.5 rounded text-[10px] font-semibold text-[#94A3B8] hover:text-white bg-[#1C2029] hover:bg-[#262B38] border border-[#2A2F3D]"
-            title="Fit full timeline to view"
+            className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+              autoFit
+                ? "text-[#14B8A6] bg-[#14B8A6]/15 border-[#14B8A6]/45"
+                : "text-[#94A3B8] hover:text-white bg-[#1C2029] hover:bg-[#262B38] border-[#2A2F3D]"
+            }`}
+            title="Auto-fit full timeline to view"
           >
-            Fit
+            Auto Fit
           </button>
           <button
-            onClick={() => setPxPerSec((z) => Math.max(0.4, Number((z * 0.7).toFixed(2))))}
+            onClick={() => {
+              setAutoFit(false);
+              setPxPerSec((z) => Math.max(0.2, Number((z * 0.7).toFixed(2))));
+            }}
             className="p-1 text-[#94A3B8] hover:text-white"
             title="Zoom out"
           >
@@ -376,15 +486,21 @@ export default function Timeline({
           </button>
           <input
             type="range"
-            min={0.4}
-            max={140}
+            min={0.2}
+            max={180}
             step={0.2}
             value={pxPerSec}
-            onChange={(e) => setPxPerSec(Number(e.target.value))}
+            onChange={(e) => {
+              setAutoFit(false);
+              setPxPerSec(Number(e.target.value));
+            }}
             className="w-24 studio-slider"
           />
           <button
-            onClick={() => setPxPerSec((z) => Math.min(140, Number((z * 1.4).toFixed(2))))}
+            onClick={() => {
+              setAutoFit(false);
+              setPxPerSec((z) => Math.min(180, Number((z * 1.4).toFixed(2))));
+            }}
             className="p-1 text-[#94A3B8] hover:text-white"
             title="Zoom in"
           >
@@ -850,6 +966,18 @@ export default function Timeline({
                 );
               })}
             </div>
+
+            {/* Video End guide when GIFs/captions/audio extend the timeline past the video */}
+            {videoEnd > 0 && contentEnd > videoEnd + 0.3 && (
+              <div
+                style={{ left: videoEnd * pxPerSec }}
+                className="pointer-events-none absolute top-6 bottom-0 border-l border-dashed border-[#F43F5E]/60 z-20"
+              >
+                <span className="absolute top-0.5 left-1 px-1 py-0.2 rounded bg-[#18111A]/90 border border-[#F43F5E]/40 text-[9px] font-mono text-[#FDA4AF] whitespace-nowrap">
+                  Video end · +{formatDurationShort(contentEnd - videoEnd)}
+                </span>
+              </div>
+            )}
 
             {/* Playhead Needle */}
             <div

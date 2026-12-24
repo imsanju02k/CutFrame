@@ -1,10 +1,14 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   Copy,
   Download,
+  FolderPlus,
+  HardDrive,
   Loader2,
   Share2,
+  Trash2,
   Wand2,
   X,
 } from "lucide-react";
@@ -21,7 +25,17 @@ import {
   getExportDimensions,
   getProjectDuration,
 } from "../lib/canvasRenderer";
-import { exportProjectVideo } from "../lib/exportEngine";
+import { exportProjectVideo, resolveExportTarget } from "../lib/exportEngine";
+import {
+  SavedDriveFolder,
+  listSavedDriveFolders,
+  openWritableInFolder,
+  openWritableViaSavePicker,
+  pickAndSaveDriveFolder,
+  removeSavedDriveFolder,
+  supportsDirectDiskWrite,
+  supportsDirectoryPicker,
+} from "../lib/diskExport";
 import { exportCaptionsSrt, exportProjectJson, formatBytes } from "../lib/storage";
 import { parseApiResponse } from "../lib/api";
 
@@ -42,24 +56,38 @@ export default function ExportModal({
   onClose,
   onNotify,
 }: ExportModalProps) {
+  const canStreamDisk = supportsDirectDiskWrite();
+  const canPickDir = supportsDirectoryPicker();
+
   const [tab, setTab] = useState<"export" | "share">(initialTab);
   const [config, setConfig] = useState<ExportConfig>({
-    resolution: "4k",
+    resolution: "1080p",
     fps: project.fps,
     quality: "high",
     format: "auto",
   });
 
+  // Saved local drives/folders for zero-OOM direct disk streaming
+  const [savedDrives, setSavedDrives] = useState<SavedDriveFolder[]>([]);
+  const [selectedDest, setSelectedDest] = useState<string>(
+    canStreamDisk ? "pick-file" : "ram-download"
+  );
+
   const [exporting, setExporting] = useState(false);
   const [progress, setProgress] = useState(0);
   const [stage, setStage] = useState("");
+  const [bytesWritten, setBytesWritten] = useState(0);
+  const [activeStreamMode, setActiveStreamMode] = useState<"disk" | "ram">("disk");
   const [exportedResult, setExportedResult] = useState<{
-    blob: Blob;
+    blob?: Blob;
     filename: string;
-    url: string;
+    url?: string;
     width: number;
     height: number;
     extension: string;
+    bytesWritten: number;
+    streamedToDisk: boolean;
+    locationLabel: string;
   } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -67,6 +95,15 @@ export default function ExportModal({
   const [shareCopy, setShareCopy] = useState<ShareCopyResult | null>(null);
   const [shareLoading, setShareLoading] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    listSavedDriveFolders().then((folders) => {
+      setSavedDrives(folders);
+      if (folders.length > 0 && canStreamDisk) {
+        setSelectedDest((prev) => (prev === "pick-file" ? folders[0].id : prev));
+      }
+    });
+  }, [canStreamDisk]);
 
   const dims = getExportDimensions(project.aspectRatio, config.resolution);
   const duration = getProjectDuration(project);
@@ -84,6 +121,9 @@ export default function ExportModal({
         8
     )
   );
+  const highOomRisk =
+    selectedDest === "ram-download" &&
+    (estMb >= 150 || config.resolution === "4k" || config.resolution === "2k");
 
   const triggerDownload = (url: string, filename: string) => {
     const a = document.createElement("a");
@@ -92,10 +132,70 @@ export default function ExportModal({
     a.click();
   };
 
+  const handleAddDrive = async () => {
+    try {
+      const added = await pickAndSaveDriveFolder();
+      if (!added) return;
+      setSavedDrives((prev) => [added, ...prev.filter((d) => d.id !== added.id)]);
+      setSelectedDest(added.id);
+      onNotify(`Added local folder "${added.name}" for direct disk rendering`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Could not open folder picker", "error");
+    }
+  };
+
+  const handleRemoveDrive = async (id: string) => {
+    await removeSavedDriveFolder(id);
+    setSavedDrives((prev) => {
+      const next = prev.filter((d) => d.id !== id);
+      if (selectedDest === id) {
+        setSelectedDest(next[0]?.id || (canStreamDisk ? "pick-file" : "ram-download"));
+      }
+      return next;
+    });
+    onNotify("Removed saved drive folder from dropdown");
+  };
+
   const handleStartExport = async () => {
+    const target = resolveExportTarget(project, config);
+    let writable: FileSystemWritableFileStream | null = null;
+    let outName = target.filename;
+    let locationLabel = "Browser Downloads";
+
+    if (selectedDest !== "ram-download" && canStreamDisk) {
+      try {
+        if (selectedDest === "pick-file") {
+          const picked = await openWritableViaSavePicker(target.filename, target.extension);
+          if (!picked) return; // user canceled OS dialog
+          writable = picked.writable;
+          outName = picked.fileName;
+          locationLabel = picked.locationLabel;
+        } else {
+          const folder = savedDrives.find((d) => d.id === selectedDest);
+          if (!folder) {
+            onNotify("Selected drive folder was not found. Pick another location.", "error");
+            return;
+          }
+          const opened = await openWritableInFolder(folder, target.filename);
+          writable = opened.writable;
+          outName = opened.fileName;
+          locationLabel = opened.locationLabel;
+        }
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? err.message : "Could not open output file on selected drive",
+          "error"
+        );
+        return;
+      }
+    }
+
     setExporting(true);
     setProgress(2);
-    setStage("Initializing renderer");
+    setBytesWritten(0);
+    setActiveStreamMode(writable ? "disk" : "ram");
+    setStage(writable ? `Streaming directly to ${locationLabel}…` : "Initializing renderer");
+    setExportedResult(null);
     const ctrl = new AbortController();
     abortRef.current = ctrl;
 
@@ -105,16 +205,28 @@ export default function ExportModal({
         assets,
         mediaCache,
         config,
-        (pct, label) => {
+        (pct, label, written) => {
           setProgress(pct);
           setStage(label);
+          if (typeof written === "number") setBytesWritten(written);
         },
-        ctrl.signal
+        ctrl.signal,
+        writable,
+        outName
       );
-      const url = URL.createObjectURL(res.blob);
-      setExportedResult({ ...res, url });
-      triggerDownload(url, res.filename);
-      onNotify(`Exported ${res.filename} with zero watermark`);
+
+      if (res.streamedToDisk) {
+        setExportedResult({
+          ...res,
+          locationLabel,
+        });
+        onNotify(`Rendered straight to "${locationLabel}" (${res.filename})`);
+      } else if (res.blob) {
+        const url = URL.createObjectURL(res.blob);
+        setExportedResult({ ...res, url, locationLabel });
+        triggerDownload(url, res.filename);
+        onNotify(`Exported ${res.filename} with zero watermark`);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Export failed";
       if (msg !== "Export canceled.") onNotify(msg, "error");
@@ -129,7 +241,7 @@ export default function ExportModal({
   };
 
   const handleNativeShare = async () => {
-    if (exportedResult) {
+    if (exportedResult?.blob && exportedResult.url) {
       const file = new File([exportedResult.blob], exportedResult.filename, {
         type: exportedResult.blob.type || "video/webm",
       });
@@ -137,7 +249,9 @@ export default function ExportModal({
         try {
           await navigator.share({
             title: project.name,
-            text: shareCopy?.shortCaption || `Edited in CutFrame (${config.resolution.toUpperCase()}, zero watermark)`,
+            text:
+              shareCopy?.shortCaption ||
+              `Edited in CutFrame (${config.resolution.toUpperCase()}, zero watermark)`,
             files: [file],
           });
           onNotify("Shared video successfully");
@@ -148,6 +262,10 @@ export default function ExportModal({
       }
       triggerDownload(exportedResult.url, exportedResult.filename);
       onNotify("Downloaded video ready to upload on your platform");
+    } else if (exportedResult?.streamedToDisk) {
+      onNotify(
+        `Your render is already saved in "${exportedResult.locationLabel}" (${exportedResult.filename}) ready to upload.`
+      );
     } else {
       setTab("export");
       onNotify("Export your video first to share the file directly");
@@ -312,16 +430,96 @@ export default function ExportModal({
                     </select>
                   </div>
                 </div>
+                {/* Local Drive / Disk-Streaming Destination (Prevents Windows OOM Crashes) */}
+                <div className="pt-2 border-t border-[#20242E] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[#94A3B8] flex items-center gap-1.5">
+                      <HardDrive className="w-3.5 h-3.5 text-[#14B8A6]" />
+                      Output Drive / Save Location
+                    </span>
+                    {canPickDir && (
+                      <button
+                        type="button"
+                        disabled={exporting}
+                        onClick={handleAddDrive}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#191C25] hover:bg-[#232836] border border-[#2A2F3D] text-[10px] font-semibold text-[#2DD4BF] disabled:opacity-50"
+                        title="Pick any local drive or folder (e.g. D:\\Videos) to add it to this dropdown"
+                      >
+                        <FolderPlus className="w-3 h-3" />
+                        Add Drive / Folder
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <select
+                      disabled={exporting}
+                      value={selectedDest}
+                      onChange={(e) => setSelectedDest(e.target.value)}
+                      className="flex-1 min-w-0 rounded-lg bg-[#171A23] border border-[#262A36] focus:border-[#14B8A6] px-3 py-2 text-[12px] text-white outline-none"
+                    >
+                      {savedDrives.length > 0 && (
+                        <optgroup label="Saved Local Drives / Folders (Direct to Disk)">
+                          {savedDrives.map((d) => (
+                            <option key={d.id} value={d.id}>
+                              Drive Folder: {d.name} (Stream to Disk · Low RAM)
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {canStreamDisk && (
+                        <option value="pick-file">
+                          Choose Drive / Location on Render… (Stream to Disk · Low RAM)
+                        </option>
+                      )}
+                      <option value="ram-download">
+                        Browser Download (RAM — short clips only)
+                      </option>
+                    </select>
+
+                    {savedDrives.some((d) => d.id === selectedDest) && (
+                      <button
+                        type="button"
+                        disabled={exporting}
+                        onClick={() => handleRemoveDrive(selectedDest)}
+                        title="Remove saved folder from dropdown"
+                        className="p-2 rounded-lg bg-[#171A23] hover:bg-[#26161B] border border-[#262A36] text-[#94A3B8] hover:text-[#F87171] disabled:opacity-50 shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {!canStreamDisk ? (
+                    <p className="text-[10px] text-[#FBBF24] leading-relaxed flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      This browser cannot stream renders directly to a local drive. Use Chrome or Edge on Windows to pick a drive and prevent OOM crashes on large/4K exports.
+                    </p>
+                  ) : selectedDest !== "ram-download" ? (
+                    <p className="text-[10px] text-[#64748B] leading-relaxed">
+                      Zero-OOM streaming active: encoded video chunks write directly to your selected local drive every second instead of filling browser RAM.
+                    </p>
+                  ) : null}
+
+                  {highOomRisk && (
+                    <div className="p-2.5 rounded-lg bg-[#422006]/45 border border-[#F59E0B]/50 flex items-start gap-2 text-[11px] text-[#FDE68A]">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-[#FBBF24] mt-0.5" />
+                      <span>
+                        Estimated ~{estMb} MB in browser RAM can crash Windows tabs with OOM. Select a local drive above (or click <strong>Add Drive / Folder</strong>) to stream directly to disk safely.
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {exporting && (
                 <div className="p-4 rounded-xl bg-[#0D0E12] border border-[#242833] space-y-2.5">
-                  <div className="flex items-center justify-between text-[12px]">
-                    <span className="text-[#CBD5E1] font-medium flex items-center gap-2">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#14B8A6]" />
-                      {stage}
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <span className="text-[#CBD5E1] font-medium flex items-center gap-2 min-w-0 truncate">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#14B8A6] shrink-0" />
+                      <span className="truncate">{stage}</span>
                     </span>
-                    <span className="font-mono tabular-nums text-[#14B8A6] font-semibold">
+                    <span className="font-mono tabular-nums text-[#14B8A6] font-semibold shrink-0">
                       {progress}%
                     </span>
                   </div>
@@ -330,6 +528,14 @@ export default function ExportModal({
                       className="h-full bg-[#14B8A6] transition-all duration-150"
                       style={{ width: `${progress}%` }}
                     />
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-[#64748B]">
+                    <span>
+                      {activeStreamMode === "disk"
+                        ? "Direct to Disk · Low RAM Mode"
+                        : "Browser RAM Buffer"}
+                    </span>
+                    <span>{formatBytes(bytesWritten)} written</span>
                   </div>
                 </div>
               )}
@@ -342,17 +548,22 @@ export default function ExportModal({
                     </p>
                     <p className="text-[11px] font-mono tabular-nums text-[#6EE7B7]">
                       {exportedResult.width}×{exportedResult.height} ·{" "}
-                      {formatBytes(exportedResult.blob.size)} · Ready
+                      {formatBytes(exportedResult.bytesWritten)} ·{" "}
+                      {exportedResult.streamedToDisk
+                        ? `Saved to ${exportedResult.locationLabel}`
+                        : "Ready"}
                     </p>
                   </div>
-                  <button
-                    onClick={() =>
-                      triggerDownload(exportedResult.url, exportedResult.filename)
-                    }
-                    className="px-3 py-1.5 rounded-lg bg-[#10B981] text-[#042419] text-[12px] font-bold shrink-0"
-                  >
-                    Save Again
-                  </button>
+                  {exportedResult.url && (
+                    <button
+                      onClick={() =>
+                        triggerDownload(exportedResult.url!, exportedResult.filename)
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-[#10B981] text-[#042419] text-[12px] font-bold shrink-0"
+                    >
+                      Save Again
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -381,15 +592,21 @@ export default function ExportModal({
                       onClick={handleCancelExport}
                       className="px-4 py-2 rounded-lg bg-[#1F2430] hover:bg-[#2B3242] text-white text-[12px] font-semibold"
                     >
-                      Cancel
+                      Cancel Render
                     </button>
                   ) : (
                     <button
                       onClick={handleStartExport}
                       className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-[#14B8A6] hover:bg-[#2DD4BF] text-[#041412] text-[13px] font-bold"
                     >
-                      <Download className="w-4 h-4 stroke-[2.5]" />
-                      Render {config.resolution.toUpperCase()}
+                      {selectedDest !== "ram-download" && canStreamDisk ? (
+                        <HardDrive className="w-4 h-4 stroke-[2.25]" />
+                      ) : (
+                        <Download className="w-4 h-4 stroke-[2.5]" />
+                      )}
+                      {selectedDest !== "ram-download" && canStreamDisk
+                        ? `Render ${config.resolution.toUpperCase()} to Disk`
+                        : `Render ${config.resolution.toUpperCase()}`}
                     </button>
                   )}
                 </div>
