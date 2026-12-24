@@ -83,6 +83,14 @@ export async function listSavedDriveFolders(): Promise<SavedDriveFolder[]> {
   }
 }
 
+export function isInCrossOriginIframe(): boolean {
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
 export async function pickAndSaveDriveFolder(): Promise<SavedDriveFolder | null> {
   const w = window as FsWindow;
   if (!w.showDirectoryPicker) {
@@ -100,7 +108,18 @@ export async function pickAndSaveDriveFolder(): Promise<SavedDriveFolder | null>
     if (err instanceof DOMException && err.name === "AbortError") {
       return null;
     }
-    throw err;
+    if (err instanceof DOMException && err.name === "SecurityError") {
+      throw new Error(
+        isInCrossOriginIframe()
+          ? "Local drive pickers are blocked inside the embedded preview frame. Open your live site in a full browser tab to pick a folder on D:\\ drive."
+          : "Windows blocks raw root drives like D:\\ directly. Create or select a subfolder like D:\\Renders instead."
+      );
+    }
+    throw new Error(
+      err instanceof Error
+        ? `${err.message} (Tip: pick a subfolder like D:\\Renders instead of root D:\\.)`
+        : "Could not access selected drive folder."
+    );
   }
 
   const entry: SavedDriveFolder = {
@@ -204,6 +223,13 @@ export async function openWritableViaSavePicker(
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
       return null;
+    }
+    if (err instanceof DOMException && err.name === "SecurityError") {
+      throw new Error(
+        isInCrossOriginIframe()
+          ? "Direct disk save is blocked inside the embedded preview frame. Open your live site in a full Chrome/Edge tab to save directly to D:\\ drive."
+          : "Choose a subfolder inside D:\\ (e.g. D:\\Renders) and retry."
+      );
     }
     throw err;
   }

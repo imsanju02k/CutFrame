@@ -386,7 +386,7 @@ export default function ExportModal({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <span className="text-[11px] font-medium text-[#94A3B8] block mb-1.5">
                       Frame Rate
@@ -427,6 +427,27 @@ export default function ExportModal({
                       <option value="standard">Standard</option>
                       <option value="high">High (Recommended)</option>
                       <option value="master">Master 4K</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <span className="text-[11px] font-medium text-[#94A3B8] block mb-1.5">
+                      Format ({resolveExportTarget(project, config).extension.toUpperCase()})
+                    </span>
+                    <select
+                      disabled={exporting}
+                      value={config.format}
+                      onChange={(e) =>
+                        setConfig((c) => ({
+                          ...c,
+                          format: e.target.value as ExportConfig["format"],
+                        }))
+                      }
+                      className="w-full rounded-lg bg-[#171A23] border border-[#262A36] px-3 py-1.5 text-[12px] text-white outline-none"
+                    >
+                      <option value="auto">Auto (MP4 if supported)</option>
+                      <option value="mp4">MP4 (Windows friendly)</option>
+                      <option value="webm">WebM (VP9)</option>
                     </select>
                   </div>
                 </div>
