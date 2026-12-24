@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Download, Film, Share2 } from "lucide-react";
+import { ArrowRightLeft, Check, Download, Film, Share2 } from "lucide-react";
 import { StudioView } from "../types/editor";
 import { formatTimecode } from "../lib/storage";
 
@@ -9,6 +9,7 @@ interface TopBarProps {
   activeView: StudioView;
   onChangeView: (view: StudioView) => void;
   lastSavedAt?: number;
+  onOpenConverter: () => void;
   onOpenExport: () => void;
   onOpenShare: () => void;
   totalDuration: number;
@@ -20,6 +21,7 @@ export default function TopBar({
   activeView,
   onChangeView,
   lastSavedAt,
+  onOpenConverter,
   onOpenExport,
   onOpenShare,
   totalDuration,
@@ -134,8 +136,17 @@ export default function TopBar({
         })}
       </nav>
 
-      {/* Zone 3: Share & Primary Export 4K action */}
+      {/* Zone 3: Convert, Share & Primary Export 4K action */}
       <div className="flex items-center gap-2 shrink-0">
+        <button
+          onClick={onOpenConverter}
+          className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-semibold text-[#CBD5E1] hover:text-white bg-[#1A1D26] hover:bg-[#232734] border border-[#2A2F3D] rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14B8A6]"
+          title="Convert MOV/WebM to MP4 or extract WAV"
+        >
+          <ArrowRightLeft className="w-3.5 h-3.5 text-[#14B8A6]" />
+          Convert
+        </button>
+
         <button
           onClick={onOpenShare}
           className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-semibold text-[#CBD5E1] hover:text-white bg-[#1A1D26] hover:bg-[#232734] border border-[#2A2F3D] rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#14B8A6]"

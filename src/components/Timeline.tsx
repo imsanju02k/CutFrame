@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -27,6 +27,7 @@ import {
   TimelineClip,
 } from "../types/editor";
 import { computeTimelineLayout, getClipDuration } from "../lib/canvasRenderer";
+import { formatDurationShort } from "../lib/storage";
 
 interface TimelineProps {
   project: EditorProject;
@@ -73,9 +74,27 @@ export default function Timeline({
 }: TimelineProps) {
   const [pxPerSec, setPxPerSec] = useState(68);
   const trackAreaRef = useRef<HTMLDivElement>(null);
+  const lastAutoFitRef = useRef<number>(0);
 
   const { slots } = computeTimelineLayout(project.clips);
   const displayDuration = Math.max(totalDuration + 4, 16);
+
+  // Auto-fit timeline when a long video (e.g., 25+ min WebM) is imported so it doesn't stretch to 100,000px
+  useEffect(() => {
+    if (totalDuration > 90 && Math.abs(totalDuration - lastAutoFitRef.current) > 30) {
+      lastAutoFitRef.current = totalDuration;
+      const viewW = trackAreaRef.current?.clientWidth || 920;
+      const fit = Math.max(0.4, Math.min(68, (viewW - 40) / Math.max(totalDuration, 1)));
+      setPxPerSec(Number(fit.toFixed(2)));
+    }
+  }, [totalDuration]);
+
+  const fitTimeline = () => {
+    const viewW = trackAreaRef.current?.clientWidth || 920;
+    const fit = Math.max(0.4, Math.min(140, (viewW - 40) / Math.max(displayDuration, 1)));
+    setPxPerSec(Number(fit.toFixed(2)));
+  };
+
   const trackWidth = Math.max(920, Math.round(displayDuration * pxPerSec));
 
   const seekFromClientX = (clientX: number) => {
@@ -185,8 +204,13 @@ export default function Timeline({
   const voiceovers = project.audioClips.filter((c) => c.track === "voiceover");
   const musicClips = project.audioClips.filter((c) => c.track === "music");
   const rulerTicks: number[] = [];
-  const step = pxPerSec < 48 ? 2 : 1;
-  for (let s = 0; s <= Math.ceil(displayDuration); s += step) rulerTicks.push(s);
+  const targetStep = 84 / Math.max(0.25, pxPerSec);
+  const niceSteps = [1, 2, 5, 10, 15, 30, 60, 120, 180, 300, 600, 900];
+  const step = niceSteps.find((st) => st >= targetStep) || Math.ceil(targetStep / 600) * 600;
+  const maxTicks = 120;
+  for (let s = 0; s <= Math.ceil(displayDuration) && rulerTicks.length < maxTicks; s += step) {
+    rulerTicks.push(s);
+  }
 
   return (
     <section className="h-[274px] shrink-0 flex flex-col bg-[#111319] border-t border-[#242833] select-none">
@@ -245,7 +269,14 @@ export default function Timeline({
         {/* Zoom Controls */}
         <div className="flex items-center gap-2">
           <button
-            onClick={() => setPxPerSec((z) => Math.max(32, z - 14))}
+            onClick={fitTimeline}
+            className="px-2 py-0.5 rounded text-[10px] font-semibold text-[#94A3B8] hover:text-white bg-[#1C2029] hover:bg-[#262B38] border border-[#2A2F3D]"
+            title="Fit full timeline to view"
+          >
+            Fit
+          </button>
+          <button
+            onClick={() => setPxPerSec((z) => Math.max(0.4, Number((z * 0.7).toFixed(2))))}
             className="p-1 text-[#94A3B8] hover:text-white"
             title="Zoom out"
           >
@@ -253,14 +284,15 @@ export default function Timeline({
           </button>
           <input
             type="range"
-            min={32}
+            min={0.4}
             max={140}
+            step={0.2}
             value={pxPerSec}
             onChange={(e) => setPxPerSec(Number(e.target.value))}
             className="w-24 studio-slider"
           />
           <button
-            onClick={() => setPxPerSec((z) => Math.min(140, z + 14))}
+            onClick={() => setPxPerSec((z) => Math.min(140, Number((z * 1.4).toFixed(2))))}
             className="p-1 text-[#94A3B8] hover:text-white"
             title="Zoom in"
           >
@@ -313,8 +345,8 @@ export default function Timeline({
                   style={{ left: sec * pxPerSec }}
                   className="absolute top-0 bottom-0 flex flex-col justify-between"
                 >
-                  <span className="text-[10px] font-mono tabular-nums text-[#64748B] pl-1 pt-0.5">
-                    0:{String(sec).padStart(2, "0")}
+                  <span className="text-[10px] font-mono tabular-nums text-[#64748B] pl-1 pt-0.5 whitespace-nowrap">
+                    {formatDurationShort(sec)}
                   </span>
                   <span className="w-px h-1.5 bg-[#333A4C]" />
                 </div>

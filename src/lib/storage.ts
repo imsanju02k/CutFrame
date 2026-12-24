@@ -195,10 +195,25 @@ export function formatBytes(bytes: number): string {
 
 export function formatTimecode(seconds: number): string {
   const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
-  const mins = Math.floor(safe / 60);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
   const secs = Math.floor(safe % 60);
   const cs = Math.floor((safe % 1) * 100);
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+  }
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+export function formatDurationShort(seconds: number): string {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
 export function exportProjectJson(project: EditorProject): void {

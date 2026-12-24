@@ -59,30 +59,14 @@ import InspectorPanel from "./components/InspectorPanel";
 import Timeline from "./components/Timeline";
 import TemplatesView from "./components/TemplatesView";
 import ProjectsView from "./components/ProjectsView";
+import { probeVideoMetadata } from "./lib/mediaProbe";
+import { ConvertResult } from "./lib/videoConverter";
 import ExportModal from "./components/ExportModal";
+import VideoConverterModal from "./components/VideoConverterModal";
 
-function readVideoDuration(url: string): Promise<{ duration: number; w: number; h: number }> {
-  return new Promise((resolve) => {
-    const v = document.createElement("video");
-    v.preload = "metadata";
-    v.muted = true;
-    const timer = window.setTimeout(() => {
-      resolve({ duration: 10, w: 1920, h: 1080 });
-    }, 6000);
-    v.onloadedmetadata = () => {
-      window.clearTimeout(timer);
-      resolve({
-        duration: Math.max(1, Number((Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 10).toFixed(2))),
-        w: v.videoWidth || 1920,
-        h: v.videoHeight || 1080,
-      });
-    };
-    v.onerror = () => {
-      window.clearTimeout(timer);
-      resolve({ duration: 10, w: 1920, h: 1080 });
-    };
-    v.src = url;
-  });
+async function readVideoDuration(url: string): Promise<{ duration: number; w: number; h: number; resolved: boolean }> {
+  const meta = await probeVideoMetadata(url);
+  return { duration: meta.duration, w: meta.width, h: meta.height, resolved: meta.resolved };
 }
 
 function readImageDims(url: string): Promise<{ w: number; h: number }> {
@@ -128,6 +112,10 @@ export default function App() {
   const [loop, setLoop] = useState(true);
   const [masterMuted, setMasterMuted] = useState(false);
   const [exportModal, setExportModal] = useState<"export" | "share" | null>(null);
+  const [converterModal, setConverterModal] = useState<{ open: boolean; assetId?: string | null }>({
+    open: false,
+    assetId: null,
+  });
 
   const [toast, setToast] = useState<{ msg: string; tone: "ok" | "error" } | null>(null);
   const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
@@ -237,8 +225,34 @@ export default function App() {
         vid.src = asset.url;
         vid.muted = true;
         vid.playsInline = true;
-        vid.preload = "auto";
-        vid.onloadeddata = () => setCacheVersion((v) => v + 1);
+        vid.preload =
+          asset.isSessionOnly || (asset.sizeBytes ?? 0) > 100 * 1024 * 1024 ? "metadata" : "auto";
+        const bump = () => setCacheVersion((v) => v + 1);
+        vid.onloadedmetadata = bump;
+        vid.onloadeddata = bump;
+        vid.oncanplay = bump;
+        // If a long .webm finishes resolving its true duration after initial import, sync it into the timeline
+        vid.ondurationchange = () => {
+          const d = vid.duration;
+          if (!Number.isFinite(d) || d <= 0) return;
+          const fixedDur = Number(d.toFixed(2));
+          if (Math.abs(fixedDur - asset.duration) > 2 && asset.duration <= 10.5) {
+            setProjects((list) =>
+              list.map((p) => ({
+                ...p,
+                customAssets: p.customAssets.map((a) =>
+                  a.id === asset.id ? { ...a, duration: fixedDur } : a
+                ),
+                clips: p.clips.map((c) =>
+                  c.assetId === asset.id && c.sourceDuration <= 10.5
+                    ? { ...c, sourceDuration: fixedDur, trimEnd: fixedDur }
+                    : c
+                ),
+              }))
+            );
+          }
+          bump();
+        };
         cache.videos.set(asset.id, vid);
       }
     });
@@ -608,6 +622,61 @@ export default function App() {
     } else if (skippedUnsupported > 0) {
       notify("Unsupported format. Use MP4, MOV, MKV, WebM, AVI, JPG, PNG, or MP3/WAV.", "error");
     }
+  };
+
+  const handleImportConverted = async (result: ConvertResult, sourceName: string) => {
+    const cleanName = `${sourceName.replace(/\.[^.]+$/, "")} (${result.extension.toUpperCase()})`;
+    if (result.extension === "wav") {
+      const peaks = await extractWaveformPeaks(result.blob, 64);
+      await handleAddAudioAssetAndClip(
+        result.blob,
+        cleanName,
+        "music",
+        result.duration,
+        peaks,
+        "local",
+        0
+      );
+      notify(`Added converted audio "${result.filename}" to music track`);
+      return;
+    }
+
+    const id = `conv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const isLarge = result.blob.size > INDEXEDDB_PERSIST_LIMIT_BYTES;
+    const blobKey = isLarge ? undefined : `blob-${id}`;
+    const url = URL.createObjectURL(result.blob);
+    setBlobUrls((prev) => ({ ...prev, [id]: url }));
+
+    const asset: MediaAsset & { kind: "video" } = {
+      id,
+      name: cleanName,
+      kind: "video",
+      source: "local",
+      blobKey,
+      isSessionOnly: isLarge,
+      mimeType: result.mimeType,
+      duration: result.duration,
+      width: result.width,
+      height: result.height,
+      sizeBytes: result.blob.size,
+      category: "upload",
+      createdAt: Date.now(),
+    };
+
+    const newClip = createClipFromAsset(asset);
+    mutateProject((p) => ({
+      ...p,
+      customAssets: [...p.customAssets, asset],
+      clips: [...p.clips, newClip],
+    }));
+    setSelected({ type: "clip", id: newClip.id });
+
+    if (!isLarge && blobKey) {
+      saveMediaBlob(blobKey, result.blob)
+        .then(() => refreshStorageStats())
+        .catch(() => {});
+    }
+    notify(`Added "${result.filename}" to timeline`);
   };
 
   const handleAddClipFromAsset = (asset: MediaAsset) => {
@@ -1176,6 +1245,10 @@ export default function App() {
           setActiveView(v);
         }}
         lastSavedAt={project.lastSavedAt}
+        onOpenConverter={() => {
+          setIsPlaying(false);
+          setConverterModal({ open: true, assetId: null });
+        }}
         onOpenExport={() => {
           setIsPlaying(false);
           setExportModal("export");
@@ -1208,6 +1281,10 @@ export default function App() {
               onApplyTransitionAll={handleApplyTransitionAll}
               onApplyFiltersAll={handleApplyFiltersAll}
               onApplySmartCut={handleApplySmartCut}
+              onOpenConverter={(assetId) => {
+                setIsPlaying(false);
+                setConverterModal({ open: true, assetId: assetId || null });
+              }}
               onNotify={notify}
             />
 
@@ -1307,6 +1384,16 @@ export default function App() {
           assets={assetMap}
           mediaCache={mediaCacheRef.current}
           onClose={() => setExportModal(null)}
+          onNotify={notify}
+        />
+      )}
+
+      {converterModal.open && (
+        <VideoConverterModal
+          assets={allAssets}
+          initialAssetId={converterModal.assetId}
+          onClose={() => setConverterModal({ open: false, assetId: null })}
+          onImportConverted={handleImportConverted}
           onNotify={notify}
         />
       )}

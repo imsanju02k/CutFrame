@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import {
+  ArrowRightLeft,
   AudioLines,
   Captions,
   Film,
@@ -37,7 +38,7 @@ import {
   TransitionType,
 } from "../types/editor";
 import { base64ToBlob, blobToBase64, extractWaveformPeaks, generateBuiltInMusicWav, getAudioDurationFromBlob } from "../lib/audioEngine";
-import { exportCaptionsSrt, formatBytes, formatTimecode, MAX_MEDIA_FILE_BYTES } from "../lib/storage";
+import { exportCaptionsSrt, formatBytes, formatDurationShort, formatTimecode, MAX_MEDIA_FILE_BYTES } from "../lib/storage";
 import { parseApiResponse } from "../lib/api";
 
 interface AssetSidebarProps {
@@ -66,6 +67,7 @@ interface AssetSidebarProps {
   onApplyTransitionAll: (transition: TransitionType) => void;
   onApplyFiltersAll: (filters: FilterSettings) => void;
   onApplySmartCut: (result: SmartCutResult) => void;
+  onOpenConverter: (assetId?: string) => void;
   onNotify: (msg: string, tone?: "ok" | "error") => void;
 }
 
@@ -97,6 +99,7 @@ export default function AssetSidebar({
   onApplyTransitionAll,
   onApplyFiltersAll,
   onApplySmartCut,
+  onOpenConverter,
   onNotify,
 }: AssetSidebarProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -420,13 +423,23 @@ export default function AssetSidebar({
             {activeTab === "ai" && "AI Auto-Trim & Merge"}
           </h2>
           {activeTab === "media" && (
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              className="text-[11px] font-semibold text-[#14B8A6] hover:text-[#2DD4BF] flex items-center gap-1"
-            >
-              <Upload className="w-3 h-3" />
-              Import
-            </button>
+            <div className="flex items-center gap-2.5">
+              <button
+                onClick={() => onOpenConverter()}
+                className="text-[11px] font-semibold text-[#94A3B8] hover:text-white flex items-center gap-1"
+                title="Convert MOV/WebM to MP4 or WAV"
+              >
+                <ArrowRightLeft className="w-3 h-3" />
+                Convert
+              </button>
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="text-[11px] font-semibold text-[#14B8A6] hover:text-[#2DD4BF] flex items-center gap-1"
+              >
+                <Upload className="w-3 h-3" />
+                Import
+              </button>
+            </div>
           )}
         </div>
 
@@ -502,6 +515,7 @@ export default function AssetSidebar({
                             src={asset.url}
                             muted
                             playsInline
+                            preload="metadata"
                             className="w-full h-full object-cover"
                           />
                         ) : (
@@ -509,13 +523,24 @@ export default function AssetSidebar({
                             <Film className="w-5 h-5" />
                           </div>
                         )}
-                        <button
-                          onClick={() => onAddClipFromAsset(asset)}
-                          className="absolute bottom-1.5 right-1.5 w-6 h-6 rounded-md bg-[#14B8A6] text-[#041412] flex items-center justify-center shadow opacity-90 group-hover:opacity-100 hover:bg-[#2DD4BF] transition-all"
-                          title="Add to timeline"
-                        >
-                          <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
-                        </button>
+                        <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1">
+                          {asset.kind === "video" && asset.source === "local" && (
+                            <button
+                              onClick={() => onOpenConverter(asset.id)}
+                              className="w-6 h-6 rounded-md bg-[#0F1218]/90 border border-[#334155] text-[#CBD5E1] hover:text-[#2DD4BF] hover:border-[#14B8A6] flex items-center justify-center shadow transition-colors"
+                              title="Convert to MP4 / WebM / WAV"
+                            >
+                              <ArrowRightLeft className="w-3 h-3" />
+                            </button>
+                          )}
+                          <button
+                            onClick={() => onAddClipFromAsset(asset)}
+                            className="w-6 h-6 rounded-md bg-[#14B8A6] text-[#041412] flex items-center justify-center shadow opacity-90 group-hover:opacity-100 hover:bg-[#2DD4BF] transition-all"
+                            title="Add to timeline"
+                          >
+                            <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+                          </button>
+                        </div>
                       </div>
                       <div className="px-2 py-1.5">
                         <p className="text-[11px] font-medium text-[#E2E8F0] truncate">
@@ -524,7 +549,7 @@ export default function AssetSidebar({
                         <p className="text-[10px] text-[#64748B] font-mono tabular-nums truncate">
                           {asset.category === "greenscreen" ? "Green Key" : asset.kind}
                           {" · "}
-                          {asset.duration.toFixed(1)}s
+                          {formatDurationShort(asset.duration)}
                           {asset.sizeBytes ? ` · ${formatBytes(asset.sizeBytes)}` : ""}
                           {asset.isSessionOnly ? " · Session" : ""}
                         </p>
