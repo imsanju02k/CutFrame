@@ -1,0 +1,6 @@
+{
+  "name": "CutFrame",
+  "description": "Zero-watermark AI video editor for social media and tech creators with local storage, 4K export, chroma key green screen, auto-captions, voiceovers, custom music, and templates.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

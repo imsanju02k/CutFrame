@@ -1,0 +1,1156 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AudioClip,
+  CaptionStylePreset,
+  EditorProject,
+  EditorTemplate,
+  FilterSettings,
+  MediaAsset,
+  SelectedItem,
+  SidebarTab,
+  SmartCutResult,
+  StickerOverlay,
+  StickerPresetId,
+  StudioView,
+  TextOverlay,
+  TimelineClip,
+  TransitionType,
+} from "./types/editor";
+import {
+  BUILTIN_ASSETS,
+  BUILTIN_TEMPLATES,
+  createClipFromAsset,
+  createDefaultProject,
+  createStickerOverlay,
+  createTextOverlay,
+} from "./data/presets";
+import {
+  getMediaStorageUsage,
+  loadActiveProjectId,
+  loadCustomTemplates,
+  loadMediaBlob,
+  loadProjects,
+  saveActiveProjectId,
+  saveCustomTemplates,
+  saveMediaBlob,
+  saveProjects,
+} from "./lib/storage";
+import {
+  MediaElementCache,
+  computeTimelineLayout,
+  getProjectDuration,
+} from "./lib/canvasRenderer";
+import TopBar from "./components/TopBar";
+import AssetSidebar from "./components/AssetSidebar";
+import PreviewCanvas from "./components/PreviewCanvas";
+import InspectorPanel from "./components/InspectorPanel";
+import Timeline from "./components/Timeline";
+import TemplatesView from "./components/TemplatesView";
+import ProjectsView from "./components/ProjectsView";
+import ExportModal from "./components/ExportModal";
+
+function readVideoDuration(url: string): Promise<{ duration: number; w: number; h: number }> {
+  return new Promise((resolve) => {
+    const v = document.createElement("video");
+    v.preload = "metadata";
+    v.muted = true;
+    v.onloadedmetadata = () => {
+      resolve({
+        duration: Math.max(1, Number((v.duration || 5).toFixed(2))),
+        w: v.videoWidth || 1280,
+        h: v.videoHeight || 720,
+      });
+    };
+    v.onerror = () => resolve({ duration: 5, w: 1280, h: 720 });
+    v.src = url;
+  });
+}
+
+function readImageDims(url: string): Promise<{ w: number; h: number }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ w: img.naturalWidth || 1280, h: img.naturalHeight || 720 });
+    img.onerror = () => resolve({ w: 1280, h: 720 });
+    img.src = url;
+  });
+}
+
+export default function App() {
+  const [projects, setProjects] = useState<EditorProject[]>(() => {
+    const stored = loadProjects();
+    if (stored.length > 0) {
+      return stored.map((p) => ({
+        ...p,
+        stickers: Array.isArray(p.stickers) ? p.stickers : [],
+      }));
+    }
+    return [createDefaultProject()];
+  });
+
+  const [activeProjectId, setActiveProjectId] = useState<string>(() => {
+    const storedId = loadActiveProjectId();
+    const stored = loadProjects();
+    if (storedId && stored.some((p) => p.id === storedId)) return storedId;
+    return stored[0]?.id || "proj-starter-tech-review";
+  });
+
+  const [customTemplates, setCustomTemplates] = useState<EditorTemplate[]>(() =>
+    loadCustomTemplates()
+  );
+
+  const [activeView, setActiveView] = useState<StudioView>("edit");
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>("media");
+  const [selected, setSelected] = useState<SelectedItem | null>({
+    type: "clip",
+    id: "starter-clip-2",
+  });
+  const [currentTime, setCurrentTime] = useState(4.4);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [loop, setLoop] = useState(true);
+  const [masterMuted, setMasterMuted] = useState(false);
+  const [exportModal, setExportModal] = useState<"export" | "share" | null>(null);
+
+  const [toast, setToast] = useState<{ msg: string; tone: "ok" | "error" } | null>(null);
+  const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
+  const [cacheVersion, setCacheVersion] = useState(0);
+  const [storageUsage, setStorageUsage] = useState({ count: 0, bytes: 0 });
+
+  // Undo / Redo stacks
+  const [past, setPast] = useState<EditorProject[]>([]);
+  const [future, setFuture] = useState<EditorProject[]>([]);
+
+  const mediaCacheRef = useRef<MediaElementCache>({
+    images: new Map(),
+    videos: new Map(),
+  });
+  const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const playLastTsRef = useRef<number | null>(null);
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+
+  const project = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) || projects[0],
+    [projects, activeProjectId]
+  );
+
+  const totalDuration = useMemo(() => getProjectDuration(project), [project]);
+
+  const notify = useCallback((msg: string, tone: "ok" | "error" = "ok") => {
+    setToast({ msg, tone });
+    window.setTimeout(() => {
+      setToast((prev) => (prev?.msg === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  // Refresh IndexedDB storage stats when projects view or uploads change
+  const refreshStorageStats = useCallback(async () => {
+    const usage = await getMediaStorageUsage();
+    setStorageUsage(usage);
+  }, []);
+
+  useEffect(() => {
+    refreshStorageStats();
+  }, [refreshStorageStats, activeView]);
+
+  // Persist projects to localStorage automatically
+  useEffect(() => {
+    saveProjects(projects);
+  }, [projects]);
+
+  useEffect(() => {
+    saveActiveProjectId(activeProjectId);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    saveCustomTemplates(customTemplates);
+  }, [customTemplates]);
+
+  // Hydrate custom IndexedDB blobs into object URLs for active project
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      for (const asset of project.customAssets) {
+        if (asset.blobKey && !blobUrls[asset.id]) {
+          const blob = await loadMediaBlob(asset.blobKey);
+          if (blob && !cancelled) {
+            const url = URL.createObjectURL(blob);
+            setBlobUrls((prev) => ({ ...prev, [asset.id]: url }));
+          }
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [project.customAssets, blobUrls]);
+
+  // Combined assets map (builtin + hydrated custom assets)
+  const allAssets = useMemo<MediaAsset[]>(() => {
+    const custom = project.customAssets.map((a) => ({
+      ...a,
+      url: blobUrls[a.id] || a.url,
+    }));
+    return [...BUILTIN_ASSETS, ...custom];
+  }, [project.customAssets, blobUrls]);
+
+  const assetMap = useMemo(() => {
+    const m = new Map<string, MediaAsset>();
+    allAssets.forEach((a) => m.set(a.id, a));
+    return m;
+  }, [allAssets]);
+
+  // Preload image & video HTML elements into canvas cache
+  useEffect(() => {
+    const cache = mediaCacheRef.current;
+    allAssets.forEach((asset) => {
+      if (!asset.url) return;
+      if (asset.kind === "image" && !cache.images.has(asset.id)) {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => setCacheVersion((v) => v + 1);
+        img.src = asset.url;
+        cache.images.set(asset.id, img);
+      } else if (asset.kind === "video" && !cache.videos.has(asset.id)) {
+        const vid = document.createElement("video");
+        vid.src = asset.url;
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.preload = "auto";
+        vid.onloadeddata = () => setCacheVersion((v) => v + 1);
+        cache.videos.set(asset.id, vid);
+      }
+    });
+  }, [allAssets]);
+
+  // Helper to commit project mutations with undo history
+  const mutateProject = useCallback(
+    (updater: (prev: EditorProject) => EditorProject, pushUndo = true) => {
+      setProjects((prevList) =>
+        prevList.map((p) => {
+          if (p.id !== activeProjectId) return p;
+          if (pushUndo) {
+            setPast((hist) => [...hist.slice(-29), p]);
+            setFuture([]);
+          }
+          const next = updater(p);
+          return { ...next, updatedAt: Date.now(), lastSavedAt: Date.now() };
+        })
+      );
+    },
+    [activeProjectId]
+  );
+
+  const handleUndo = useCallback(() => {
+    setPast((prevPast) => {
+      if (prevPast.length === 0) return prevPast;
+      const previous = prevPast[prevPast.length - 1];
+      setFuture((f) => [project, ...f.slice(0, 29)]);
+      setProjects((list) => list.map((p) => (p.id === activeProjectId ? previous : p)));
+      return prevPast.slice(0, -1);
+    });
+  }, [project, activeProjectId]);
+
+  const handleRedo = useCallback(() => {
+    setFuture((prevFuture) => {
+      if (prevFuture.length === 0) return prevFuture;
+      const next = prevFuture[0];
+      setPast((h) => [...h.slice(-29), project]);
+      setProjects((list) => list.map((p) => (p.id === activeProjectId ? next : p)));
+      return prevFuture.slice(1);
+    });
+  }, [project, activeProjectId]);
+
+  // Sync audio playback during timeline play
+  const syncAudioElements = useCallback(
+    (t: number, playing: boolean) => {
+      const els = audioElsRef.current;
+      const activeIds = new Set(project.audioClips.map((c) => c.id));
+      for (const [id, el] of els.entries()) {
+        if (!activeIds.has(id)) {
+          el.pause();
+          els.delete(id);
+        }
+      }
+
+      project.audioClips.forEach((clip) => {
+        const asset = assetMap.get(clip.assetId);
+        if (!asset?.url) return;
+        let el = els.get(clip.id);
+        if (!el) {
+          el = new Audio(asset.url);
+          el.preload = "auto";
+          els.set(clip.id, el);
+        }
+        const dur = Math.max(0.2, clip.trimEnd - clip.trimStart);
+        const inRange = t >= clip.startTime && t < clip.startTime + dur;
+        const desiredTime = clip.trimStart + (t - clip.startTime);
+
+        if (playing && inRange && !clip.muted && !masterMuted) {
+          // Compute fade gain envelope
+          const local = t - clip.startTime;
+          let vol = clip.volume;
+          if (clip.fadeIn > 0 && local < clip.fadeIn) {
+            vol *= local / clip.fadeIn;
+          }
+          if (clip.fadeOut > 0 && local > dur - clip.fadeOut) {
+            vol *= Math.max(0, (dur - local) / clip.fadeOut);
+          }
+          el.volume = Math.max(0, Math.min(1, vol));
+          if (Math.abs(el.currentTime - desiredTime) > 0.25) {
+            el.currentTime = desiredTime;
+          }
+          if (el.paused) el.play().catch(() => {});
+        } else {
+          if (!el.paused) el.pause();
+        }
+      });
+    },
+    [project.audioClips, assetMap, masterMuted]
+  );
+
+  // Sync video element frame time
+  const syncVideoElements = useCallback(
+    (t: number, playing: boolean) => {
+      const { slots } = computeTimelineLayout(project.clips);
+      const activeSlot = slots.find((s) => t >= s.start && t < s.end);
+      for (const [assetId, vid] of mediaCacheRef.current.videos.entries()) {
+        if (activeSlot && activeSlot.clip.assetId === assetId) {
+          const desired =
+            activeSlot.clip.trimStart +
+            (t - activeSlot.start) * (activeSlot.clip.speed || 1);
+          vid.muted = masterMuted || activeSlot.clip.muted;
+          vid.volume = Math.max(0, Math.min(1, activeSlot.clip.volume));
+          vid.playbackRate = activeSlot.clip.speed || 1;
+          if (Math.abs(vid.currentTime - desired) > (playing ? 0.3 : 0.08)) {
+            try {
+              vid.currentTime = desired;
+            } catch {
+              // ignore seek race
+            }
+          }
+          if (playing && vid.paused) vid.play().catch(() => {});
+          if (!playing && !vid.paused) vid.pause();
+        } else if (!vid.paused) {
+          vid.pause();
+        }
+      }
+    },
+    [project.clips, masterMuted]
+  );
+
+  // Master rAF playback loop
+  useEffect(() => {
+    if (!isPlaying) {
+      playLastTsRef.current = null;
+      syncAudioElements(currentTimeRef.current, false);
+      syncVideoElements(currentTimeRef.current, false);
+      return;
+    }
+
+    let rafId = 0;
+    const step = (ts: number) => {
+      if (playLastTsRef.current === null) playLastTsRef.current = ts;
+      const dt = Math.min(0.1, (ts - playLastTsRef.current) / 1000);
+      playLastTsRef.current = ts;
+
+      let next = currentTimeRef.current + dt;
+      if (next >= totalDuration) {
+        if (loop) {
+          next = 0;
+        } else {
+          setCurrentTime(totalDuration);
+          setIsPlaying(false);
+          return;
+        }
+      }
+      setCurrentTime(next);
+      syncAudioElements(next, true);
+      syncVideoElements(next, true);
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, totalDuration, loop, syncAudioElements, syncVideoElements]);
+
+  const handleSeek = useCallback(
+    (time: number) => {
+      const clamped = Math.max(0, Math.min(totalDuration, time));
+      setCurrentTime(clamped);
+      syncAudioElements(clamped, isPlaying);
+      syncVideoElements(clamped, isPlaying);
+    },
+    [totalDuration, isPlaying, syncAudioElements, syncVideoElements]
+  );
+
+  // Actions
+  const handleUploadMedia = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const imported: MediaAsset[] = [];
+
+    for (const file of Array.from(files)) {
+      const id = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const isVideo = file.type.startsWith("video/");
+      const isImage = file.type.startsWith("image/");
+      if (!isVideo && !isImage) continue;
+
+      const blobKey = `blob-${id}`;
+      await saveMediaBlob(blobKey, file);
+      const url = URL.createObjectURL(file);
+      setBlobUrls((prev) => ({ ...prev, [id]: url }));
+
+      let duration = 4.5;
+      let width = 1920;
+      let height = 1080;
+      if (isVideo) {
+        const meta = await readVideoDuration(url);
+        duration = meta.duration;
+        width = meta.w;
+        height = meta.h;
+      } else {
+        const dims = await readImageDims(url);
+        width = dims.w;
+        height = dims.h;
+      }
+
+      imported.push({
+        id,
+        name: file.name.replace(/\.[^.]+$/, ""),
+        kind: isVideo ? "video" : "image",
+        source: "local",
+        blobKey,
+        mimeType: file.type,
+        duration,
+        width,
+        height,
+        sizeBytes: file.size,
+        category: "upload",
+        createdAt: Date.now(),
+      });
+    }
+
+    if (imported.length > 0) {
+      const visualClips = imported
+        .filter(
+          (asset): asset is MediaAsset & { kind: "video" | "image" } =>
+            asset.kind === "video" || asset.kind === "image"
+        )
+        .map((asset) => createClipFromAsset(asset));
+      mutateProject((p) => ({
+        ...p,
+        customAssets: [...p.customAssets, ...imported],
+        clips: [...p.clips, ...visualClips],
+      }));
+      await refreshStorageStats();
+      notify(`Imported ${imported.length} file${imported.length > 1 ? "s" : ""} locally`);
+    }
+  };
+
+  const handleAddClipFromAsset = (asset: MediaAsset) => {
+    if (asset.kind === "audio") return;
+    const newClip = createClipFromAsset({ ...asset, kind: asset.kind });
+    mutateProject((p) => ({ ...p, clips: [...p.clips, newClip] }));
+    setSelected({ type: "clip", id: newClip.id });
+    notify(`Added "${asset.name}" to timeline`);
+  };
+
+  const handleAddAudioAssetAndClip = async (
+    blob: Blob,
+    name: string,
+    track: "music" | "voiceover",
+    duration: number,
+    waveform: number[],
+    source: "local" | "generated" | "recorded",
+    startTime = 0
+  ) => {
+    const id = `audio-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const blobKey = `blob-${id}`;
+    await saveMediaBlob(blobKey, blob);
+    const url = URL.createObjectURL(blob);
+    setBlobUrls((prev) => ({ ...prev, [id]: url }));
+
+    const asset: MediaAsset = {
+      id,
+      name,
+      kind: "audio",
+      source,
+      blobKey,
+      mimeType: blob.type || "audio/wav",
+      duration,
+      sizeBytes: blob.size,
+      waveform,
+      category: track,
+      createdAt: Date.now(),
+    };
+
+    const audioClip: AudioClip = {
+      id: `aclip-${Math.random().toString(36).slice(2, 9)}`,
+      assetId: id,
+      name,
+      track,
+      startTime: Number(Math.max(0, startTime).toFixed(2)),
+      sourceDuration: duration,
+      trimStart: 0,
+      trimEnd: duration,
+      volume: track === "music" ? 0.38 : 0.95,
+      fadeIn: track === "music" ? 0.5 : 0.05,
+      fadeOut: track === "music" ? 1.0 : 0.1,
+      muted: false,
+      waveform,
+    };
+
+    mutateProject((p) => ({
+      ...p,
+      customAssets: [...p.customAssets, asset],
+      audioClips: [...p.audioClips, audioClip],
+    }));
+    setSelected({ type: "audio", id: audioClip.id });
+    await refreshStorageStats();
+  };
+
+  const handleAddText = (
+    kind: "title" | "caption",
+    preset: CaptionStylePreset,
+    text = "New Caption"
+  ) => {
+    const ov = createTextOverlay(text, Number(currentTime.toFixed(2)), 3.0, kind, preset);
+    mutateProject((p) => ({ ...p, texts: [...p.texts, ov] }));
+    setSelected({ type: "text", id: ov.id });
+  };
+
+  const handleReplaceCaptions = (
+    captions: Array<{ text: string; start: number; end: number }>,
+    preset: CaptionStylePreset
+  ) => {
+    const nextTexts: TextOverlay[] = captions.map((c) =>
+      createTextOverlay(
+        c.text,
+        Math.max(0, Number(c.start.toFixed(2))),
+        Math.max(0.6, Number((c.end - c.start).toFixed(2))),
+        "caption",
+        preset
+      )
+    );
+    mutateProject((p) => ({
+      ...p,
+      texts: [...p.texts.filter((t) => t.kind === "title"), ...nextTexts],
+    }));
+  };
+
+  const handleAddSticker = (presetId: StickerPresetId) => {
+    const stk = createStickerOverlay(presetId, currentTime);
+    mutateProject((p) => ({ ...p, stickers: [...(p.stickers || []), stk] }));
+    setSelected({ type: "sticker", id: stk.id });
+  };
+
+  const handleUploadCustomSticker = async (files: FileList | null) => {
+    if (!files || !files[0]) return;
+    const file = files[0];
+    const id = `sticker-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const blobKey = `blob-${id}`;
+    await saveMediaBlob(blobKey, file);
+    const url = URL.createObjectURL(file);
+    setBlobUrls((prev) => ({ ...prev, [id]: url }));
+    const dims = await readImageDims(url);
+
+    const asset: MediaAsset = {
+      id,
+      name: file.name.replace(/\.[^.]+$/, ""),
+      kind: "image",
+      source: "local",
+      blobKey,
+      mimeType: file.type || "image/gif",
+      duration: 3.5,
+      width: dims.w,
+      height: dims.h,
+      sizeBytes: file.size,
+      category: "upload",
+      createdAt: Date.now(),
+    };
+
+    const stk = createStickerOverlay("custom", currentTime, {
+      label: asset.name,
+      assetId: id,
+      duration: 3.5,
+      y: 35,
+      scale: 1,
+    });
+
+    mutateProject((p) => ({
+      ...p,
+      customAssets: [...p.customAssets, asset],
+      stickers: [...(p.stickers || []), stk],
+    }));
+    setSelected({ type: "sticker", id: stk.id });
+    await refreshStorageStats();
+    notify(`Added custom meme "${asset.name}"`);
+  };
+
+  const handleUpdateSticker = useCallback(
+    (id: string, patch: Partial<StickerOverlay>) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          stickers: (p.stickers || []).map((s) =>
+            s.id === id ? { ...s, ...patch } : s
+          ),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleUpdateClip = useCallback(
+    (clipId: string, patch: Partial<TimelineClip>) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          clips: p.clips.map((c) => (c.id === clipId ? { ...c, ...patch } : c)),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleUpdateText = useCallback(
+    (id: string, patch: Partial<TextOverlay>) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          texts: p.texts.map((t) => (t.id === id ? { ...t, ...patch } : t)),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleUpdateAudio = useCallback(
+    (id: string, patch: Partial<AudioClip>) => {
+      mutateProject(
+        (p) => ({
+          ...p,
+          audioClips: p.audioClips.map((a) => (a.id === id ? { ...a, ...patch } : a)),
+        }),
+        false
+      );
+    },
+    [mutateProject]
+  );
+
+  const handleSplitAtPlayhead = useCallback(() => {
+    const { slots } = computeTimelineLayout(project.clips);
+    const slot = slots.find(
+      (s) => currentTime > s.start + 0.35 && currentTime < s.end - 0.35
+    );
+    if (!slot) {
+      notify("Place the playhead inside a clip (away from edges) to split", "error");
+      return;
+    }
+    const splitPoint =
+      slot.clip.trimStart + (currentTime - slot.start) * (slot.clip.speed || 1);
+    const first: TimelineClip = {
+      ...slot.clip,
+      trimEnd: Number(splitPoint.toFixed(2)),
+    };
+    const second: TimelineClip = {
+      ...slot.clip,
+      id: `clip-${Math.random().toString(36).slice(2, 9)}`,
+      trimStart: Number(splitPoint.toFixed(2)),
+      transitionIn: "none",
+    };
+
+    mutateProject((p) => {
+      const idx = p.clips.findIndex((c) => c.id === slot.clip.id);
+      if (idx === -1) return p;
+      const next = [...p.clips];
+      next.splice(idx, 1, first, second);
+      return { ...p, clips: next };
+    });
+    setSelected({ type: "clip", id: second.id });
+    notify("Clip split at playhead");
+  }, [project.clips, currentTime, mutateProject, notify]);
+
+  const handleDeleteSelected = useCallback(() => {
+    if (!selected) return;
+    mutateProject((p) => {
+      if (selected.type === "clip") {
+        return { ...p, clips: p.clips.filter((c) => c.id !== selected.id) };
+      }
+      if (selected.type === "text") {
+        return { ...p, texts: p.texts.filter((t) => t.id !== selected.id) };
+      }
+      if (selected.type === "sticker") {
+        return {
+          ...p,
+          stickers: (p.stickers || []).filter((s) => s.id !== selected.id),
+        };
+      }
+      return { ...p, audioClips: p.audioClips.filter((a) => a.id !== selected.id) };
+    });
+    setSelected(null);
+  }, [selected, mutateProject]);
+
+  const handleDuplicateSelected = useCallback(() => {
+    if (!selected) return;
+    mutateProject((p) => {
+      if (selected.type === "clip") {
+        const idx = p.clips.findIndex((c) => c.id === selected.id);
+        if (idx === -1) return p;
+        const copy = {
+          ...p.clips[idx],
+          id: `clip-${Math.random().toString(36).slice(2, 9)}`,
+        };
+        const next = [...p.clips];
+        next.splice(idx + 1, 0, copy);
+        return { ...p, clips: next };
+      }
+      if (selected.type === "text") {
+        const t = p.texts.find((x) => x.id === selected.id);
+        if (!t) return p;
+        return {
+          ...p,
+          texts: [
+            ...p.texts,
+            {
+              ...t,
+              id: `txt-${Math.random().toString(36).slice(2, 9)}`,
+              startTime: Number((t.startTime + t.duration + 0.2).toFixed(2)),
+            },
+          ],
+        };
+      }
+      if (selected.type === "sticker") {
+        const s = (p.stickers || []).find((x) => x.id === selected.id);
+        if (!s) return p;
+        return {
+          ...p,
+          stickers: [
+            ...(p.stickers || []),
+            {
+              ...s,
+              id: `stk-${Math.random().toString(36).slice(2, 9)}`,
+              startTime: Number((s.startTime + s.duration + 0.2).toFixed(2)),
+            },
+          ],
+        };
+      }
+      const a = p.audioClips.find((x) => x.id === selected.id);
+      if (!a) return p;
+      return {
+        ...p,
+        audioClips: [
+          ...p.audioClips,
+          {
+            ...a,
+            id: `aclip-${Math.random().toString(36).slice(2, 9)}`,
+            startTime: Number((a.startTime + 2).toFixed(2)),
+          },
+        ],
+      };
+    });
+    notify("Duplicated item");
+  }, [selected, mutateProject, notify]);
+
+  const handleMoveClip = (clipId: string, dir: -1 | 1) => {
+    mutateProject((p) => {
+      const idx = p.clips.findIndex((c) => c.id === clipId);
+      const target = idx + dir;
+      if (idx === -1 || target < 0 || target >= p.clips.length) return p;
+      const next = [...p.clips];
+      [next[idx], next[target]] = [next[target], next[idx]];
+      return { ...p, clips: next };
+    });
+  };
+
+  const handleApplyTransitionAll = (transition: TransitionType) => {
+    mutateProject((p) => ({
+      ...p,
+      clips: p.clips.map((c) => ({ ...c, transitionIn: transition })),
+    }));
+  };
+
+  const handleApplyFiltersAll = (filters: FilterSettings) => {
+    mutateProject((p) => ({
+      ...p,
+      clips: p.clips.map((c) => ({ ...c, filters: { ...filters } })),
+    }));
+  };
+
+  const handleApplySmartCut = (result: SmartCutResult) => {
+    mutateProject((p) => {
+      const byId = new Map(p.clips.map((c) => [c.id, c]));
+      const nextClips: TimelineClip[] = [];
+      result.orderedClips.forEach((plan) => {
+        const orig = byId.get(plan.id);
+        if (!orig) return;
+        const start = Math.max(0, Math.min(orig.sourceDuration - 0.8, plan.trimStart));
+        const end = Math.max(start + 0.8, Math.min(orig.sourceDuration, plan.trimEnd));
+        nextClips.push({
+          ...orig,
+          trimStart: Number(start.toFixed(2)),
+          trimEnd: Number(end.toFixed(2)),
+          transitionIn: plan.transitionIn,
+        });
+      });
+      const hook = createTextOverlay(result.hookTitle, 0.2, 2.8, "title", "bold-creator", {
+        y: 46,
+        fontSize: 70,
+        animation: "pop",
+      });
+      const caps = result.suggestedCaptions.map((sc) =>
+        createTextOverlay(
+          sc.text,
+          Math.max(0, sc.start),
+          Math.max(0.8, sc.end - sc.start),
+          "caption",
+          "bold-creator"
+        )
+      );
+      return {
+        ...p,
+        clips: nextClips.length > 0 ? nextClips : p.clips,
+        texts: [hook, ...caps],
+      };
+    });
+    setCurrentTime(0);
+  };
+
+  // Templates & Projects management
+  const handleApplyTemplate = (tpl: EditorTemplate) => {
+    const newId = `proj-${Date.now()}`;
+    const now = Date.now();
+    const fresh: EditorProject = {
+      id: newId,
+      name: tpl.name,
+      description: tpl.description,
+      aspectRatio: tpl.aspectRatio,
+      fps: 30,
+      backgroundColor: "#0D0E12",
+      clips: tpl.clips.map((c) => ({
+        ...c,
+        id: `clip-${Math.random().toString(36).slice(2, 9)}`,
+      })),
+      audioClips: tpl.audioClips.map((a) => ({
+        ...a,
+        id: `aclip-${Math.random().toString(36).slice(2, 9)}`,
+      })),
+      texts: tpl.texts.map((t) => ({
+        ...t,
+        id: `txt-${Math.random().toString(36).slice(2, 9)}`,
+      })),
+      stickers: (tpl.stickers || []).map((s) => ({
+        ...s,
+        id: `stk-${Math.random().toString(36).slice(2, 9)}`,
+      })),
+      customAssets: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    setProjects((list) => [fresh, ...list]);
+    setActiveProjectId(newId);
+    setSelected(fresh.clips[0] ? { type: "clip", id: fresh.clips[0].id } : null);
+    setCurrentTime(0);
+    setIsPlaying(false);
+    setActiveView("edit");
+    notify(`Applied template "${tpl.name}"`);
+  };
+
+  const handleSaveCurrentAsTemplate = (
+    name: string,
+    category: EditorTemplate["category"]
+  ) => {
+    const firstClipAsset = assetMap.get(project.clips[0]?.assetId || "");
+    const tpl: EditorTemplate = {
+      id: `ctpl-${Date.now()}`,
+      name,
+      category,
+      description: `Custom ${project.aspectRatio} timeline with ${project.clips.length} clips and ${project.texts.length} captions.`,
+      aspectRatio: project.aspectRatio,
+      durationLabel: `${totalDuration.toFixed(1)}s`,
+      previewImage: firstClipAsset?.kind === "image" ? firstClipAsset.url : undefined,
+      isCustom: true,
+      clips: project.clips,
+      audioClips: [],
+      texts: project.texts,
+      stickers: project.stickers || [],
+    };
+    setCustomTemplates((prev) => [tpl, ...prev]);
+    notify(`Saved "${name}" to local templates`);
+  };
+
+  const handleCreateProject = () => {
+    const p = createDefaultProject();
+    p.id = `proj-${Date.now()}`;
+    p.name = `Untitled Cut ${projects.length + 1}`;
+    setProjects((list) => [p, ...list]);
+    setActiveProjectId(p.id);
+    setCurrentTime(0);
+    setIsPlaying(false);
+    setActiveView("edit");
+    notify(`Created "${p.name}"`);
+  };
+
+  const handleDuplicateProject = (id: string) => {
+    const orig = projects.find((p) => p.id === id);
+    if (!orig) return;
+    const copy: EditorProject = {
+      ...orig,
+      id: `proj-${Date.now()}`,
+      name: `${orig.name} (Copy)`,
+      updatedAt: Date.now(),
+      createdAt: Date.now(),
+    };
+    setProjects((list) => [copy, ...list]);
+    notify("Project duplicated");
+  };
+
+  const handleDeleteProject = (id: string) => {
+    if (projects.length <= 1) return;
+    const remaining = projects.filter((p) => p.id !== id);
+    setProjects(remaining);
+    if (activeProjectId === id) {
+      setActiveProjectId(remaining[0].id);
+      setCurrentTime(0);
+    }
+    notify("Project deleted");
+  };
+
+  const handleImportProjectJson = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as EditorProject;
+      if (!parsed || !Array.isArray(parsed.clips)) {
+        throw new Error("Invalid project file format");
+      }
+      const imported: EditorProject = {
+        ...parsed,
+        id: `proj-${Date.now()}`,
+        updatedAt: Date.now(),
+      };
+      setProjects((list) => [imported, ...list]);
+      setActiveProjectId(imported.id);
+      setActiveView("edit");
+      notify(`Imported "${imported.name}"`);
+    } catch {
+      notify("Could not import project JSON file", "error");
+    }
+  };
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (activeView !== "edit" || exportModal) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        setIsPlaying((p) => !p);
+      } else if (e.key.toLowerCase() === "s" && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        handleSplitAtPlayhead();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        handleDeleteSelected();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        handleSeek(currentTimeRef.current - 0.25);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        handleSeek(currentTimeRef.current + 0.25);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    activeView,
+    exportModal,
+    handleSplitAtPlayhead,
+    handleDeleteSelected,
+    handleUndo,
+    handleRedo,
+    handleSeek,
+  ]);
+
+  const selectedClip =
+    selected?.type === "clip"
+      ? project.clips.find((c) => c.id === selected.id) || null
+      : null;
+  const selectedText =
+    selected?.type === "text"
+      ? project.texts.find((t) => t.id === selected.id) || null
+      : null;
+  const selectedAudio =
+    selected?.type === "audio"
+      ? project.audioClips.find((a) => a.id === selected.id) || null
+      : null;
+  const selectedSticker =
+    selected?.type === "sticker"
+      ? (project.stickers || []).find((s) => s.id === selected.id) || null
+      : null;
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#0D0E12] text-[#F1F5F9] overflow-hidden">
+      <TopBar
+        projectName={project.name}
+        onRenameProject={(name) => mutateProject((p) => ({ ...p, name }))}
+        activeView={activeView}
+        onChangeView={(v) => {
+          setIsPlaying(false);
+          setActiveView(v);
+        }}
+        lastSavedAt={project.lastSavedAt}
+        onOpenExport={() => {
+          setIsPlaying(false);
+          setExportModal("export");
+        }}
+        onOpenShare={() => {
+          setIsPlaying(false);
+          setExportModal("share");
+        }}
+        totalDuration={totalDuration}
+      />
+
+      {activeView === "edit" && (
+        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+            <AssetSidebar
+              activeTab={sidebarTab}
+              onChangeTab={setSidebarTab}
+              project={project}
+              allAssets={allAssets}
+              selectedClip={selectedClip}
+              playhead={currentTime}
+              onUploadMedia={handleUploadMedia}
+              onAddClipFromAsset={handleAddClipFromAsset}
+              onAddAudioAssetAndClip={handleAddAudioAssetAndClip}
+              onAddText={handleAddText}
+              onReplaceCaptions={handleReplaceCaptions}
+              onAddSticker={handleAddSticker}
+              onUploadCustomSticker={handleUploadCustomSticker}
+              onUpdateClip={handleUpdateClip}
+              onApplyTransitionAll={handleApplyTransitionAll}
+              onApplyFiltersAll={handleApplyFiltersAll}
+              onApplySmartCut={handleApplySmartCut}
+              onNotify={notify}
+            />
+
+            <PreviewCanvas
+              project={project}
+              currentTime={currentTime}
+              totalDuration={totalDuration}
+              isPlaying={isPlaying}
+              loop={loop}
+              masterMuted={masterMuted}
+              mediaCache={mediaCacheRef.current}
+              cacheVersion={cacheVersion}
+              onTogglePlay={() => setIsPlaying((p) => !p)}
+              onSeek={handleSeek}
+              onToggleLoop={() => setLoop((l) => !l)}
+              onToggleMute={() => setMasterMuted((m) => !m)}
+              onChangeAspectRatio={(aspectRatio) =>
+                mutateProject((p) => ({ ...p, aspectRatio }))
+              }
+            />
+
+            <InspectorPanel
+              project={project}
+              selectedClip={selectedClip}
+              selectedText={selectedText}
+              selectedAudio={selectedAudio}
+              selectedSticker={selectedSticker}
+              onUpdateClip={handleUpdateClip}
+              onUpdateText={handleUpdateText}
+              onUpdateAudio={handleUpdateAudio}
+              onUpdateSticker={handleUpdateSticker}
+              onDeleteSelected={handleDeleteSelected}
+              onUpdateProject={(patch) => mutateProject((p) => ({ ...p, ...patch }))}
+            />
+          </div>
+
+          <Timeline
+            project={project}
+            assets={assetMap}
+            currentTime={currentTime}
+            totalDuration={totalDuration}
+            selected={selected}
+            canUndo={past.length > 0}
+            canRedo={future.length > 0}
+            onSelect={setSelected}
+            onSeek={handleSeek}
+            onSplitAtPlayhead={handleSplitAtPlayhead}
+            onDuplicateSelected={handleDuplicateSelected}
+            onDeleteSelected={handleDeleteSelected}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onMoveClip={handleMoveClip}
+            onUpdateClip={handleUpdateClip}
+            onUpdateText={handleUpdateText}
+            onUpdateAudio={handleUpdateAudio}
+            onUpdateSticker={handleUpdateSticker}
+          />
+        </div>
+      )}
+
+      {activeView === "templates" && (
+        <TemplatesView
+          builtInTemplates={BUILTIN_TEMPLATES}
+          customTemplates={customTemplates}
+          onApplyTemplate={handleApplyTemplate}
+          onSaveCurrentAsTemplate={handleSaveCurrentAsTemplate}
+          onDeleteCustomTemplate={(id) =>
+            setCustomTemplates((prev) => prev.filter((t) => t.id !== id))
+          }
+        />
+      )}
+
+      {activeView === "projects" && (
+        <ProjectsView
+          projects={projects}
+          activeProjectId={activeProjectId}
+          storageUsage={storageUsage}
+          onOpenProject={(id) => {
+            setActiveProjectId(id);
+            setCurrentTime(0);
+            setSelected(null);
+            setActiveView("edit");
+          }}
+          onCreateProject={handleCreateProject}
+          onDuplicateProject={handleDuplicateProject}
+          onDeleteProject={handleDeleteProject}
+          onImportProjectJson={handleImportProjectJson}
+        />
+      )}
+
+      {exportModal && (
+        <ExportModal
+          initialTab={exportModal}
+          project={project}
+          assets={assetMap}
+          mediaCache={mediaCacheRef.current}
+          onClose={() => setExportModal(null)}
+          onNotify={notify}
+        />
+      )}
+
+      {/* Clean transient toast notification */}
+      {toast && (
+        <div
+          className={`fixed bottom-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-lg text-[12px] font-semibold shadow-xl border ${
+            toast.tone === "error"
+              ? "bg-[#450A0A] border-[#DC2626]/60 text-[#FECACA]"
+              : "bg-[#151A24] border-[#14B8A6]/50 text-[#F1F5F9]"
+          }`}
+        >
+          {toast.msg}
+        </div>
+      )}
+    </div>
+  );
+}
