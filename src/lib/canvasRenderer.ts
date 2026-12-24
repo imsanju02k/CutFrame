@@ -11,6 +11,7 @@ import { drawStickerOverlay } from "./stickerRenderer";
 export interface MediaElementCache {
   images: Map<string, HTMLImageElement>;
   videos: Map<string, HTMLVideoElement>;
+  lastFrames?: Map<string, HTMLCanvasElement>;
   chromaScratch?: HTMLCanvasElement;
   frameScratch?: HTMLCanvasElement;
 }
@@ -147,7 +148,12 @@ function buildFilterString(f: FilterSettings): string {
   return parts.length ? parts.join(" ") : "none";
 }
 
-function getSourceDims(source: HTMLImageElement | HTMLVideoElement): { w: number; h: number } {
+function getSourceDims(
+  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement
+): { w: number; h: number } {
+  if (source instanceof HTMLCanvasElement) {
+    return { w: source.width || 1280, h: source.height || 720 };
+  }
   if (source instanceof HTMLVideoElement) {
     return { w: source.videoWidth || 1280, h: source.videoHeight || 720 };
   }
@@ -212,7 +218,7 @@ function drawFitted(
 }
 
 function applyChromaKey(
-  source: HTMLImageElement | HTMLVideoElement,
+  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
   chroma: ChromaKeySettings,
   cache: MediaElementCache,
   maxWidth: number
@@ -285,12 +291,44 @@ function applyChromaKey(
   return scratch;
 }
 
+function snapshotVideoFrame(
+  assetId: string,
+  vid: HTMLVideoElement,
+  cache: MediaElementCache
+): void {
+  if (!vid.videoWidth || !vid.videoHeight) return;
+  try {
+    if (!cache.lastFrames) cache.lastFrames = new Map();
+    let c = cache.lastFrames.get(assetId);
+    const scale = vid.videoWidth > 1280 ? 1280 / vid.videoWidth : 1;
+    const tw = Math.max(16, Math.round(vid.videoWidth * scale));
+    const th = Math.max(16, Math.round(vid.videoHeight * scale));
+    if (!c) {
+      c = document.createElement("canvas");
+      cache.lastFrames.set(assetId, c);
+    }
+    if (c.width !== tw || c.height !== th) {
+      c.width = tw;
+      c.height = th;
+    }
+    const sctx = c.getContext("2d");
+    if (sctx) sctx.drawImage(vid, 0, 0, tw, th);
+  } catch {
+    // ignore canvas snapshot issues
+  }
+}
+
 function getSourceElement(
   assetId: string,
   cache: MediaElementCache
-): HTMLImageElement | HTMLVideoElement | null {
+): HTMLImageElement | HTMLVideoElement | HTMLCanvasElement | null {
   const vid = cache.videos.get(assetId);
-  if (vid && vid.readyState >= 2) return vid;
+  if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
+    snapshotVideoFrame(assetId, vid, cache);
+    return vid;
+  }
+  const fallbackFrame = cache.lastFrames?.get(assetId);
+  if (fallbackFrame && fallbackFrame.width > 0) return fallbackFrame;
   const img = cache.images.get(assetId);
   if (img && img.complete && img.naturalWidth > 0) return img;
   return null;

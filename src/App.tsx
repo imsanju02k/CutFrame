@@ -123,13 +123,20 @@ export default function App() {
   const [cacheVersion, setCacheVersion] = useState(0);
   const [storageUsage, setStorageUsage] = useState({ count: 0, bytes: 0 });
 
-  // Undo / Redo stacks
+  // Undo / Redo stacks (ref-backed so updates never nest setState inside React updaters)
   const [past, setPast] = useState<EditorProject[]>([]);
   const [future, setFuture] = useState<EditorProject[]>([]);
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const pastRef = useRef(past);
+  pastRef.current = past;
+  const futureRef = useRef(future);
+  futureRef.current = future;
 
   const mediaCacheRef = useRef<MediaElementCache>({
     images: new Map(),
     videos: new Map(),
+    lastFrames: new Map(),
   });
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -195,14 +202,16 @@ export default function App() {
     };
   }, [project.customAssets, blobUrls]);
 
-  // Combined assets map (builtin + hydrated custom assets)
+  // Combined assets map (builtin excluding deleted + hydrated custom assets)
   const allAssets = useMemo<MediaAsset[]>(() => {
+    const hidden = new Set(project.hiddenAssetIds || []);
+    const builtins = BUILTIN_ASSETS.filter((a) => !hidden.has(a.id));
     const custom = project.customAssets.map((a) => ({
       ...a,
       url: blobUrls[a.id] || a.url,
     }));
-    return [...BUILTIN_ASSETS, ...custom];
-  }, [project.customAssets, blobUrls]);
+    return [...builtins, ...custom];
+  }, [project.customAssets, project.hiddenAssetIds, blobUrls]);
 
   const assetMap = useMemo(() => {
     const m = new Map<string, MediaAsset>();
@@ -232,6 +241,7 @@ export default function App() {
         vid.onloadedmetadata = bump;
         vid.onloadeddata = bump;
         vid.oncanplay = bump;
+        vid.onseeked = bump;
         // If a long .webm finishes resolving its true duration after initial import, sync it into the timeline
         vid.ondurationchange = () => {
           const d = vid.duration;
@@ -259,43 +269,107 @@ export default function App() {
     });
   }, [allAssets]);
 
-  // Helper to commit project mutations with undo history
+  // Helper to commit project mutations with flat, reliable undo history
+  const pushUndoSnapshot = useCallback(() => {
+    const current =
+      projectsRef.current.find((p) => p.id === activeProjectId) || projectsRef.current[0];
+    if (!current) return;
+    const nextPast = [...pastRef.current.slice(-29), current];
+    pastRef.current = nextPast;
+    futureRef.current = [];
+    setPast(nextPast);
+    setFuture([]);
+  }, [activeProjectId]);
+
   const mutateProject = useCallback(
     (updater: (prev: EditorProject) => EditorProject, pushUndo = true) => {
-      setProjects((prevList) =>
-        prevList.map((p) => {
-          if (p.id !== activeProjectId) return p;
-          if (pushUndo) {
-            setPast((hist) => [...hist.slice(-29), p]);
-            setFuture([]);
-          }
-          const next = updater(p);
-          return { ...next, updatedAt: Date.now(), lastSavedAt: Date.now() };
-        })
-      );
+      const list = projectsRef.current;
+      const current = list.find((p) => p.id === activeProjectId);
+      if (!current) return;
+      if (pushUndo) {
+        const nextPast = [...pastRef.current.slice(-29), current];
+        pastRef.current = nextPast;
+        futureRef.current = [];
+        setPast(nextPast);
+        setFuture([]);
+      }
+      const updated = {
+        ...updater(current),
+        updatedAt: Date.now(),
+        lastSavedAt: Date.now(),
+      };
+      const nextList = list.map((p) => (p.id === activeProjectId ? updated : p));
+      projectsRef.current = nextList;
+      setProjects(nextList);
     },
     [activeProjectId]
   );
 
-  const handleUndo = useCallback(() => {
-    setPast((prevPast) => {
-      if (prevPast.length === 0) return prevPast;
-      const previous = prevPast[prevPast.length - 1];
-      setFuture((f) => [project, ...f.slice(0, 29)]);
-      setProjects((list) => list.map((p) => (p.id === activeProjectId ? previous : p)));
-      return prevPast.slice(0, -1);
+  const ensureValidSelection = useCallback((restored: EditorProject) => {
+    setSelected((prev) => {
+      if (prev) {
+        const exists =
+          (prev.type === "clip" && restored.clips.some((c) => c.id === prev.id)) ||
+          (prev.type === "text" && restored.texts.some((t) => t.id === prev.id)) ||
+          (prev.type === "audio" && restored.audioClips.some((a) => a.id === prev.id)) ||
+          (prev.type === "sticker" && (restored.stickers || []).some((s) => s.id === prev.id));
+        if (exists) return prev;
+      }
+      const { slots } = computeTimelineLayout(restored.clips);
+      const t = currentTimeRef.current;
+      const slot =
+        slots.find((s) => t >= s.start && t < s.end) || slots[0] || null;
+      return slot ? { type: "clip", id: slot.clip.id } : null;
     });
-  }, [project, activeProjectId]);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    const hist = pastRef.current;
+    if (hist.length === 0) return;
+    const previous = hist[hist.length - 1];
+    const current =
+      projectsRef.current.find((p) => p.id === activeProjectId) || projectsRef.current[0];
+
+    const nextPast = hist.slice(0, -1);
+    const nextFuture = current ? [current, ...futureRef.current.slice(0, 29)] : futureRef.current;
+    const nextList = projectsRef.current.map((p) =>
+      p.id === activeProjectId ? previous : p
+    );
+
+    pastRef.current = nextPast;
+    futureRef.current = nextFuture;
+    projectsRef.current = nextList;
+
+    setPast(nextPast);
+    setFuture(nextFuture);
+    setProjects(nextList);
+    ensureValidSelection(previous);
+    setCacheVersion((v) => v + 1);
+  }, [activeProjectId, ensureValidSelection]);
 
   const handleRedo = useCallback(() => {
-    setFuture((prevFuture) => {
-      if (prevFuture.length === 0) return prevFuture;
-      const next = prevFuture[0];
-      setPast((h) => [...h.slice(-29), project]);
-      setProjects((list) => list.map((p) => (p.id === activeProjectId ? next : p)));
-      return prevFuture.slice(1);
-    });
-  }, [project, activeProjectId]);
+    const fut = futureRef.current;
+    if (fut.length === 0) return;
+    const nextState = fut[0];
+    const current =
+      projectsRef.current.find((p) => p.id === activeProjectId) || projectsRef.current[0];
+
+    const nextPast = current ? [...pastRef.current.slice(-29), current] : pastRef.current;
+    const nextFuture = fut.slice(1);
+    const nextList = projectsRef.current.map((p) =>
+      p.id === activeProjectId ? nextState : p
+    );
+
+    pastRef.current = nextPast;
+    futureRef.current = nextFuture;
+    projectsRef.current = nextList;
+
+    setPast(nextPast);
+    setFuture(nextFuture);
+    setProjects(nextList);
+    ensureValidSelection(nextState);
+    setCacheVersion((v) => v + 1);
+  }, [activeProjectId, ensureValidSelection]);
 
   // Helper to get or initialize shared AudioContext for live noise-cancellation preview
   const getAudioCtx = useCallback(() => {
@@ -441,7 +515,8 @@ export default function App() {
             vid.volume = Math.max(0, Math.min(1, activeSlot.clip.volume));
           }
 
-          if (Math.abs(vid.currentTime - desired) > (playing ? 0.35 : 0.08)) {
+          const seekTol = playing ? 0.45 : 0.04;
+          if (Math.abs(vid.currentTime - desired) > seekTol && !vid.seeking) {
             try {
               vid.currentTime = desired;
             } catch {
@@ -500,6 +575,27 @@ export default function App() {
       syncVideoElements(clamped, isPlaying);
     },
     [totalDuration, isPlaying, syncAudioElements, syncVideoElements]
+  );
+
+  const handlePreviewTrimFrame = useCallback(
+    (assetId: string, sourceTimeSec: number, timelineTimeSec: number) => {
+      const clampedTl = Math.max(0, Math.min(totalDuration + 1, timelineTimeSec));
+      currentTimeRef.current = clampedTl;
+      setCurrentTime(clampedTl);
+      const vid = mediaCacheRef.current.videos.get(assetId);
+      if (vid) {
+        if (!vid.paused) vid.pause();
+        if (Math.abs(vid.currentTime - sourceTimeSec) > 0.02) {
+          try {
+            vid.currentTime = Math.max(0, sourceTimeSec);
+          } catch {
+            // ignore seek race
+          }
+        }
+      }
+      setCacheVersion((v) => v + 1);
+    },
+    [totalDuration]
   );
 
   // Actions — zero-copy fast import up to 5 GB (fixes 500MB+ IndexedDB quota stalls!)
@@ -715,10 +811,15 @@ export default function App() {
     }
     videoGraphRef.current.delete(asset.id);
     mediaCacheRef.current.images.delete(asset.id);
+    mediaCacheRef.current.lastFrames?.delete(asset.id);
   };
 
   const handleDeleteAsset = (assetId: string) => {
-    const asset = project.customAssets.find((a) => a.id === assetId);
+    const customAsset = project.customAssets.find((a) => a.id === assetId);
+    const builtinAsset = !customAsset
+      ? BUILTIN_ASSETS.find((a) => a.id === assetId)
+      : undefined;
+    const asset = customAsset || builtinAsset;
     if (!asset) return;
 
     const removedClipIds = new Set(
@@ -731,13 +832,18 @@ export default function App() {
       (project.stickers || []).filter((s) => s.assetId === assetId).map((s) => s.id)
     );
 
-    cleanupAssetRuntime(asset);
-    setBlobUrls((prev) => {
-      if (!(assetId in prev)) return prev;
-      const next = { ...prev };
-      delete next[assetId];
-      return next;
-    });
+    if (customAsset) {
+      cleanupAssetRuntime(customAsset);
+      setBlobUrls((prev) => {
+        if (!(assetId in prev)) return prev;
+        const next = { ...prev };
+        delete next[assetId];
+        return next;
+      });
+    } else {
+      mediaCacheRef.current.images.delete(assetId);
+      mediaCacheRef.current.videos.delete(assetId);
+    }
 
     // Pause and dispose any audio elements tied to removed audio clips
     removedAudioIds.forEach((cid) => {
@@ -757,7 +863,12 @@ export default function App() {
 
     mutateProject((p) => ({
       ...p,
-      customAssets: p.customAssets.filter((a) => a.id !== assetId),
+      customAssets: customAsset
+        ? p.customAssets.filter((a) => a.id !== assetId)
+        : p.customAssets,
+      hiddenAssetIds: builtinAsset
+        ? Array.from(new Set([...(p.hiddenAssetIds || []), assetId]))
+        : p.hiddenAssetIds,
       clips: p.clips
         .filter((c) => c.assetId !== assetId)
         .map((c) =>
@@ -784,6 +895,11 @@ export default function App() {
         ? `Deleted "${asset.name}" and ${usedCount} linked timeline item${usedCount > 1 ? "s" : ""}`
         : `Deleted "${asset.name}" from Media Library`
     );
+  };
+
+  const handleRestoreBuiltinAssets = () => {
+    mutateProject((p) => ({ ...p, hiddenAssetIds: [] }));
+    notify("Restored built-in starter media");
   };
 
   const handleClearCustomAssets = () => {
@@ -1030,24 +1146,32 @@ export default function App() {
   );
 
   const handleSplitAtPlayhead = useCallback(() => {
-    const { slots } = computeTimelineLayout(project.clips);
-    const slot = slots.find(
-      (s) => currentTime > s.start + 0.35 && currentTime < s.end - 0.35
-    );
+    const current =
+      projectsRef.current.find((p) => p.id === activeProjectId) || projectsRef.current[0];
+    if (!current) return;
+    const t = currentTimeRef.current;
+    const { slots } = computeTimelineLayout(current.clips);
+    const slot = slots.find((s) => t > s.start + 0.2 && t < s.end - 0.2);
     if (!slot) {
       notify("Place the playhead inside a clip (away from edges) to split", "error");
       return;
     }
-    const splitPoint =
-      slot.clip.trimStart + (currentTime - slot.start) * (slot.clip.speed || 1);
+    const splitPoint = Math.max(
+      slot.clip.trimStart + 0.15,
+      Math.min(
+        slot.clip.trimEnd - 0.15,
+        slot.clip.trimStart + (t - slot.start) * (slot.clip.speed || 1)
+      )
+    );
+    const rounded = Number(splitPoint.toFixed(2));
     const first: TimelineClip = {
       ...slot.clip,
-      trimEnd: Number(splitPoint.toFixed(2)),
+      trimEnd: rounded,
     };
     const second: TimelineClip = {
       ...slot.clip,
       id: `clip-${Math.random().toString(36).slice(2, 9)}`,
-      trimStart: Number(splitPoint.toFixed(2)),
+      trimStart: rounded,
       transitionIn: "none",
     };
 
@@ -1059,8 +1183,19 @@ export default function App() {
       return { ...p, clips: next };
     });
     setSelected({ type: "clip", id: second.id });
+
+    // Keep preview locked on exact split frame with zero blank flash
+    const vid = mediaCacheRef.current.videos.get(slot.clip.assetId);
+    if (vid && Math.abs(vid.currentTime - rounded) > 0.15) {
+      try {
+        vid.currentTime = rounded;
+      } catch {
+        // ignore seek race
+      }
+    }
+    setCacheVersion((v) => v + 1);
     notify("Clip split at playhead");
-  }, [project.clips, currentTime, mutateProject, notify]);
+  }, [activeProjectId, mutateProject, notify]);
 
   const handleDeleteSelected = useCallback(() => {
     if (!selected) return;
@@ -1472,6 +1607,8 @@ export default function App() {
               onAddClipFromAsset={handleAddClipFromAsset}
               onDeleteAsset={handleDeleteAsset}
               onClearCustomAssets={handleClearCustomAssets}
+              hiddenBuiltinCount={project.hiddenAssetIds?.length || 0}
+              onRestoreBuiltinAssets={handleRestoreBuiltinAssets}
               onAddAudioAssetAndClip={handleAddAudioAssetAndClip}
               onAddText={handleAddText}
               onReplaceCaptions={handleReplaceCaptions}
@@ -1543,6 +1680,8 @@ export default function App() {
             onInsertAssetAtIndex={handleInsertAssetAtIndex}
             onDropLocalFiles={(files) => void handleUploadMedia(files)}
             onUpdateClip={handleUpdateClip}
+            onBeforeTrim={pushUndoSnapshot}
+            onPreviewTrimFrame={handlePreviewTrimFrame}
             onUpdateText={handleUpdateText}
             onUpdateAudio={handleUpdateAudio}
             onUpdateSticker={handleUpdateSticker}

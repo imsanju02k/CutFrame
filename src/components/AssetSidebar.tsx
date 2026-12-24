@@ -39,6 +39,8 @@ import {
   TransitionType,
 } from "../types/editor";
 import { base64ToBlob, blobToBase64, extractWaveformPeaks, generateBuiltInMusicWav, getAudioDurationFromBlob } from "../lib/audioEngine";
+import { computeTimelineLayout } from "../lib/canvasRenderer";
+import { extractSpeechWavFromMedia } from "../lib/videoAudioExtract";
 import { exportCaptionsSrt, formatBytes, formatDurationShort, formatTimecode, MAX_MEDIA_FILE_BYTES } from "../lib/storage";
 import { parseApiResponse } from "../lib/api";
 
@@ -53,6 +55,8 @@ interface AssetSidebarProps {
   onAddClipFromAsset: (asset: MediaAsset) => void;
   onDeleteAsset: (assetId: string) => void;
   onClearCustomAssets: () => void;
+  hiddenBuiltinCount: number;
+  onRestoreBuiltinAssets: () => void;
   onAddAudioAssetAndClip: (
     blob: Blob,
     name: string,
@@ -99,6 +103,8 @@ export default function AssetSidebar({
   onAddClipFromAsset,
   onDeleteAsset,
   onClearCustomAssets,
+  hiddenBuiltinCount,
+  onRestoreBuiltinAssets,
   onAddAudioAssetAndClip,
   onAddText,
   onReplaceCaptions,
@@ -411,26 +417,94 @@ export default function AssetSidebar({
     };
     try {
       if (mode === "audio") {
-        const asset = audioAssets.find((a) => a.id === captionSourceAssetId) || audioAssets[0];
-        if (!asset?.url) {
-          throw new Error("Add a voiceover or audio file first to transcribe.");
+        const videoSlots = computeTimelineLayout(project.clips).slots.filter(
+          (s) => s.clip.kind === "video"
+        );
+        const rawSourceId =
+          captionSourceAssetId ||
+          (selectedClip?.kind === "video" ? `clip:${selectedClip.id}` : "") ||
+          (videoSlots[0] ? `clip:${videoSlots[0].clip.id}` : "") ||
+          audioAssets[0]?.id ||
+          "";
+
+        if (!rawSourceId) {
+          throw new Error("Import a video with voice or add an audio clip first.");
         }
-        const blob = await fetch(asset.url).then((r) => r.blob());
-        const b64 = await blobToBase64(blob);
-        const matchingAudioClip = project.audioClips.find((c) => c.assetId === asset.id);
+
+        let audioBlob: Blob;
+        let mimeType = "audio/wav";
+        let duration = 12;
+        let startOffset = 0;
+        let sourceLabel = "audio";
+        let truncated = false;
+
+        if (rawSourceId.startsWith("clip:")) {
+          const clipId = rawSourceId.slice(5);
+          const slot = videoSlots.find((s) => s.clip.id === clipId);
+          const asset = slot ? allAssets.find((a) => a.id === slot.clip.assetId) : undefined;
+          if (!slot || !asset?.url) {
+            throw new Error("Selected video clip could not be loaded.");
+          }
+          onNotify(`Extracting voice track from "${slot.clip.name}"…`);
+          const extracted = await extractSpeechWavFromMedia(
+            asset.url,
+            slot.clip.trimStart,
+            slot.clip.trimEnd,
+            asset.sizeBytes
+          );
+          audioBlob = extracted.blob;
+          mimeType = extracted.mimeType;
+          duration = extracted.duration;
+          startOffset = slot.start;
+          sourceLabel = slot.clip.name;
+          truncated = extracted.truncated;
+        } else {
+          const asset = allAssets.find((a) => a.id === rawSourceId);
+          if (!asset?.url) {
+            throw new Error("Selected audio source could not be loaded.");
+          }
+          if (asset.kind === "video") {
+            onNotify(`Extracting voice track from "${asset.name}"…`);
+            const extracted = await extractSpeechWavFromMedia(
+              asset.url,
+              0,
+              asset.duration,
+              asset.sizeBytes
+            );
+            audioBlob = extracted.blob;
+            mimeType = extracted.mimeType;
+            duration = extracted.duration;
+            truncated = extracted.truncated;
+          } else {
+            audioBlob = await fetch(asset.url).then((r) => r.blob());
+            mimeType = audioBlob.type || asset.mimeType || "audio/wav";
+            duration = asset.duration;
+          }
+          const matchingAudioClip = project.audioClips.find((c) => c.assetId === asset.id);
+          startOffset = matchingAudioClip?.startTime || 0;
+          sourceLabel = asset.name;
+        }
+
+        const b64 = await blobToBase64(audioBlob);
         const resp = await fetch("/api/ai/transcribe", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             audioBase64: b64,
-            mimeType: blob.type || asset.mimeType || "audio/wav",
-            duration: asset.duration,
-            startOffset: matchingAudioClip?.startTime || 0,
+            mimeType,
+            duration,
+            startOffset,
           }),
         });
-        const data = await parseApiResponse<{ captions?: Array<{ text: string; start: number; end: number }> }>(resp);
+        const data = await parseApiResponse<{
+          captions?: Array<{ text: string; start: number; end: number }>;
+        }>(resp);
         onReplaceCaptions(data.captions || [], captionPreset, captionOpts);
-        onNotify(`Generated ${(data.captions || []).length} word-highlighted captions from audio`);
+        onNotify(
+          truncated
+            ? `Generated ${(data.captions || []).length} captions from first 6 min of "${sourceLabel}"`
+            : `Generated ${(data.captions || []).length} word-highlighted captions from "${sourceLabel}"`
+        );
       } else {
         const text =
           captionScript.trim() ||
@@ -633,6 +707,15 @@ export default function AssetSidebar({
                     Clips & Backdrop Assets
                   </span>
                   <div className="flex items-center gap-2">
+                    {hiddenBuiltinCount > 0 && (
+                      <button
+                        onClick={onRestoreBuiltinAssets}
+                        className="text-[10px] font-medium text-[#14B8A6] hover:text-[#2DD4BF] transition-colors"
+                        title="Restore deleted built-in starter assets"
+                      >
+                        Restore ({hiddenBuiltinCount})
+                      </button>
+                    )}
                     {project.customAssets.length > 0 && (
                       confirmClearMedia ? (
                         <div className="flex items-center gap-1">
@@ -659,7 +742,7 @@ export default function AssetSidebar({
                           title="Delete all uploaded media from library"
                         >
                           <Trash2 className="w-3 h-3" />
-                          Clear Uploads
+                          Clear
                         </button>
                       )
                     )}
@@ -702,24 +785,22 @@ export default function AssetSidebar({
                             <Film className="w-5 h-5" />
                           </div>
                         )}
-                        {asset.source !== "builtin" && (
-                          <button
-                            draggable={false}
-                            onDragStart={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                            }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onDeleteAsset(asset.id);
-                            }}
-                            className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-[#0F1218]/90 border border-[#334155] text-[#CBD5E1] hover:text-[#FECACA] hover:bg-[#7F1D1D] hover:border-[#DC2626] flex items-center justify-center shadow opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all"
-                            title={`Delete "${asset.name}" from Media Library`}
-                            aria-label={`Delete ${asset.name}`}
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        )}
+                        <button
+                          draggable={false}
+                          onDragStart={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteAsset(asset.id);
+                          }}
+                          className="absolute top-1.5 right-1.5 w-6 h-6 rounded-md bg-[#0F1218]/90 border border-[#334155] text-[#CBD5E1] hover:text-[#FECACA] hover:bg-[#7F1D1D] hover:border-[#DC2626] flex items-center justify-center shadow opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-all"
+                          title={`Delete "${asset.name}" from Media Library`}
+                          aria-label={`Delete ${asset.name}`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
                         <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1">
                           {asset.kind === "video" && asset.source === "local" && (
                             <button
@@ -1036,39 +1117,81 @@ export default function AssetSidebar({
 
               <div className="border-t border-[#20242E] pt-3.5 space-y-2.5">
                 <span className="text-[11px] font-medium text-[#94A3B8] block">
-                  AI Auto-Captions from Audio
+                  AI Auto-Captions from Video Voice / Audio
                 </span>
-                {audioAssets.length > 0 ? (
-                  <>
-                    <select
-                      value={captionSourceAssetId || audioAssets[0].id}
-                      onChange={(e) => setCaptionSourceAssetId(e.target.value)}
-                      className="w-full rounded-lg bg-[#0D0E12] border border-[#262A36] px-2.5 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
-                    >
-                      {audioAssets.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.name} ({a.duration.toFixed(1)}s)
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      disabled={captionLoading}
-                      onClick={() => handleGenerateCaptions("audio")}
-                      className="w-full py-2 px-3 rounded-lg bg-[#8B5CF6] hover:bg-[#A78BFA] text-white text-[12px] font-bold flex items-center justify-center gap-1.5 disabled:opacity-60"
-                    >
-                      {captionLoading ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Captions className="w-3.5 h-3.5" />
-                      )}
-                      Transcribe Audio to Captions
-                    </button>
-                  </>
-                ) : (
-                  <p className="text-[11px] text-[#64748B] leading-relaxed">
-                    Generate a voiceover or upload an audio clip in the Audio tab to transcribe it directly into synced captions.
-                  </p>
-                )}
+                {(() => {
+                  const videoSlots = computeTimelineLayout(project.clips).slots.filter(
+                    (s) => s.clip.kind === "video"
+                  );
+                  const videoAssetsOnly = allAssets.filter((a) => a.kind === "video");
+                  const hasSources =
+                    videoSlots.length > 0 || videoAssetsOnly.length > 0 || audioAssets.length > 0;
+                  const defaultVal =
+                    (selectedClip?.kind === "video" ? `clip:${selectedClip.id}` : "") ||
+                    (videoSlots[0] ? `clip:${videoSlots[0].clip.id}` : "") ||
+                    audioAssets[0]?.id ||
+                    videoAssetsOnly[0]?.id ||
+                    "";
+
+                  return hasSources ? (
+                    <>
+                      <select
+                        value={captionSourceAssetId || defaultVal}
+                        onChange={(e) => setCaptionSourceAssetId(e.target.value)}
+                        className="w-full rounded-lg bg-[#0D0E12] border border-[#262A36] px-2.5 py-1.5 text-[12px] text-[#E2E8F0] outline-none"
+                      >
+                        {videoSlots.length > 0 && (
+                          <optgroup label="Video Clips on Timeline">
+                            {videoSlots.map((s) => (
+                              <option key={`clip:${s.clip.id}`} value={`clip:${s.clip.id}`}>
+                                Video Voice: {s.clip.name} ({formatDurationShort(s.duration)})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {audioAssets.length > 0 && (
+                          <optgroup label="Audio & Voiceover Tracks">
+                            {audioAssets.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                Audio: {a.name} ({formatDurationShort(a.duration)})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {videoAssetsOnly.length > 0 && (
+                          <optgroup label="Library Videos">
+                            {videoAssetsOnly.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                Library: {a.name} ({formatDurationShort(a.duration)})
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </select>
+                      <button
+                        disabled={captionLoading}
+                        onClick={() => handleGenerateCaptions("audio")}
+                        className="w-full py-2 px-3 rounded-lg bg-[#8B5CF6] hover:bg-[#A78BFA] text-white text-[12px] font-bold flex items-center justify-center gap-1.5 disabled:opacity-60"
+                      >
+                        {captionLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Captions className="w-3.5 h-3.5" />
+                        )}
+                        {captionLoading
+                          ? "Extracting Voice & Captioning…"
+                          : "Generate from Video Voice / Audio"}
+                      </button>
+                      <p className="text-[10px] text-[#64748B] leading-relaxed">
+                        Extracts speech directly from your video clip (trimmed range, up to 6 min per run) and syncs highlighted captions to the timeline.
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-[11px] text-[#64748B] leading-relaxed">
+                      Import a video with speech or generate a voiceover to transcribe it automatically into highlighted captions.
+                    </p>
+                  );
+                })()}
               </div>
 
               <div className="border-t border-[#20242E] pt-3.5 space-y-2.5">

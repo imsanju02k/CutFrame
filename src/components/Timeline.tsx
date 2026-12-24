@@ -52,6 +52,8 @@ interface TimelineProps {
   onInsertAssetAtIndex: (assetId: string, insertIndex: number) => void;
   onDropLocalFiles: (files: FileList | null) => void;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
+  onBeforeTrim?: () => void;
+  onPreviewTrimFrame?: (assetId: string, sourceTimeSec: number, timelineTimeSec: number) => void;
   onUpdateText: (textId: string, patch: Partial<TextOverlay>) => void;
   onUpdateAudio: (audioId: string, patch: Partial<AudioClip>) => void;
   onUpdateSticker: (stickerId: string, patch: Partial<StickerOverlay>) => void;
@@ -77,6 +79,8 @@ export default function Timeline({
   onInsertAssetAtIndex,
   onDropLocalFiles,
   onUpdateClip,
+  onBeforeTrim,
+  onPreviewTrimFrame,
   onUpdateText,
   onUpdateAudio,
   onUpdateSticker,
@@ -132,25 +136,32 @@ export default function Timeline({
   const startTrimClip = (
     e: React.PointerEvent,
     clip: TimelineClip,
-    side: "left" | "right"
+    side: "left" | "right",
+    slotStart: number
   ) => {
     e.stopPropagation();
+    e.preventDefault();
+    onSelect({ type: "clip", id: clip.id });
+    onBeforeTrim?.();
     const startX = e.clientX;
     const origStart = clip.trimStart;
     const origEnd = clip.trimEnd;
+    const speed = clip.speed || 1;
 
     const onMove = (ev: PointerEvent) => {
       const dx = ev.clientX - startX;
-      const dt = (dx / pxPerSec) * (clip.speed || 1);
+      const dt = (dx / pxPerSec) * speed;
       if (side === "left") {
-        const next = Math.max(0, Math.min(origEnd - 0.5, origStart + dt));
-        onUpdateClip(clip.id, { trimStart: Number(next.toFixed(2)) });
+        const next = Number(Math.max(0, Math.min(origEnd - 0.5, origStart + dt)).toFixed(2));
+        onUpdateClip(clip.id, { trimStart: next });
+        onPreviewTrimFrame?.(clip.assetId, next, slotStart + 0.02);
       } else {
-        const next = Math.max(
-          origStart + 0.5,
-          Math.min(clip.sourceDuration, origEnd + dt)
+        const next = Number(
+          Math.max(origStart + 0.5, Math.min(clip.sourceDuration, origEnd + dt)).toFixed(2)
         );
-        onUpdateClip(clip.id, { trimEnd: Number(next.toFixed(2)) });
+        onUpdateClip(clip.id, { trimEnd: next });
+        const previewTl = slotStart + Math.max(0.05, (next - origStart) / speed - 0.04);
+        onPreviewTrimFrame?.(clip.assetId, next, previewTl);
       }
     };
     const onUp = () => {
@@ -720,16 +731,16 @@ export default function Timeline({
                     <div
                       draggable={false}
                       onDragStart={(e) => e.preventDefault()}
-                      onPointerDown={(e) => startTrimClip(e, clip, "left")}
-                      className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-[#14B8A6] z-20"
-                      title="Drag to trim start"
+                      onPointerDown={(e) => startTrimClip(e, clip, "left", start)}
+                      className="absolute left-0 top-0 bottom-0 w-2.5 cursor-ew-resize bg-[#14B8A6]/0 group-hover:bg-[#14B8A6]/35 hover:!bg-[#14B8A6] z-20 transition-colors"
+                      title="Drag to trim start (live preview)"
                     />
                     <div
                       draggable={false}
                       onDragStart={(e) => e.preventDefault()}
-                      onPointerDown={(e) => startTrimClip(e, clip, "right")}
-                      className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-[#14B8A6] z-20"
-                      title="Drag to trim end"
+                      onPointerDown={(e) => startTrimClip(e, clip, "right", start)}
+                      className="absolute right-0 top-0 bottom-0 w-2.5 cursor-ew-resize bg-[#14B8A6]/0 group-hover:bg-[#14B8A6]/35 hover:!bg-[#14B8A6] z-20 transition-colors"
+                      title="Drag to trim end (live preview)"
                     />
                   </div>
                 );

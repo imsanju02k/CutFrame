@@ -198,6 +198,7 @@ export interface EditorProject {
   texts: TextOverlay[];
   stickers: StickerOverlay[];
   customAssets: MediaAsset[]; // metadata only; blobs live in IndexedDB
+  hiddenAssetIds?: string[]; // built-in starter assets removed from this project's library
   updatedAt: number;
   createdAt: number;
   lastSavedAt?: number;
