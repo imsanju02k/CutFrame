@@ -145,6 +145,7 @@ export default function App() {
     images: new Map(),
     videos: new Map(),
     lastFrames: new Map(),
+    lastSnapshotMs: new Map(),
   });
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -152,12 +153,28 @@ export default function App() {
   const videoGraphRef = useRef<Map<string, VoiceFxNodes>>(new Map());
   const playLastTsRef = useRef<number | null>(null);
   const currentTimeRef = useRef(currentTime);
-  currentTimeRef.current = currentTime;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const activeSlotIdRef = useRef<string | null>(null);
+  const activeAssetIdRef = useRef<string | null>(null);
+  const activeClipEndSrcRef = useRef<number>(0);
+  const uiSyncLastMsRef = useRef<number>(0);
+
+  // Only mirror React state back into ref when paused so throttled UI updates never clobber the 60fps clock
+  if (!isPlaying && Math.abs(currentTimeRef.current - currentTime) > 0.001) {
+    currentTimeRef.current = currentTime;
+  }
 
   const project = useMemo(
     () => projects.find((p) => p.id === activeProjectId) || projects[0],
     [projects, activeProjectId]
   );
+  const projectRef = useRef(project);
+  projectRef.current = project;
+
+  const timelineLayout = useMemo(() => computeTimelineLayout(project.clips), [project.clips]);
+  const timelineLayoutRef = useRef(timelineLayout);
+  timelineLayoutRef.current = timelineLayout;
 
   const totalDuration = useMemo(() => getProjectDuration(project), [project]);
 
@@ -248,15 +265,21 @@ export default function App() {
       } else if (asset.kind === "video" && !cache.videos.has(asset.id)) {
         const vid = document.createElement("video");
         vid.src = asset.url;
-        vid.muted = true;
+        vid.muted = false;
         vid.playsInline = true;
-        vid.preload =
-          asset.isSessionOnly || (asset.sizeBytes ?? 0) > 100 * 1024 * 1024 ? "metadata" : "auto";
+        // Keep streaming buffer warm on long 30-60 min local videos so playback doesn't stall at ~5s
+        vid.preload = "auto";
+        if (/^https?:\/\//i.test(asset.url)) {
+          vid.crossOrigin = "anonymous";
+        }
         const bump = () => setCacheVersion((v) => v + 1);
-        vid.onloadedmetadata = bump;
-        vid.onloadeddata = bump;
-        vid.oncanplay = bump;
-        vid.onseeked = bump;
+        const bumpIfPaused = () => {
+          if (!isPlayingRef.current) bump();
+        };
+        vid.onloadedmetadata = bumpIfPaused;
+        vid.onloadeddata = bumpIfPaused;
+        vid.oncanplay = bumpIfPaused;
+        vid.onseeked = bumpIfPaused;
         // If a long .webm finishes resolving its true duration after initial import, sync it into the timeline
         vid.ondurationchange = () => {
           const d = vid.duration;
@@ -402,9 +425,10 @@ export default function App() {
 
   // Sync audio playback during timeline play with live Web Audio DSP voice FX + music auto-ducking
   const syncAudioElements = useCallback(
-    (t: number, playing: boolean) => {
+    (t: number, playing: boolean, forceSeek = false, holdForBuffer = false) => {
       const els = audioElsRef.current;
-      const activeIds = new Set(project.audioClips.map((c) => c.id));
+      const activeAudioList = projectRef.current.audioClips;
+      const activeIds = new Set(activeAudioList.map((c) => c.id));
       for (const [id, el] of els.entries()) {
         if (!activeIds.has(id)) {
           el.pause();
@@ -414,30 +438,34 @@ export default function App() {
       }
 
       // Check whether any unmuted voiceover clip requesting auto-duck is currently playing
-      const isVoiceActive = project.audioClips.some((c) => {
+      const isVoiceActive = activeAudioList.some((c) => {
         if (c.track !== "voiceover" || c.muted) return false;
         if (c.voiceFx && c.voiceFx.autoDuckMusic === false) return false;
         const dur = Math.max(0.2, c.trimEnd - c.trimStart);
         return t >= c.startTime && t < c.startTime + dur;
       });
 
-      project.audioClips.forEach((clip) => {
+      activeAudioList.forEach((clip) => {
         const asset = assetMap.get(clip.assetId);
         if (!asset?.url) return;
         let el = els.get(clip.id);
         if (!el) {
           el = new Audio(asset.url);
           el.preload = "auto";
-          el.crossOrigin = "anonymous";
+          if (/^https?:\/\//i.test(asset.url)) {
+            el.crossOrigin = "anonymous";
+          }
           els.set(clip.id, el);
         }
         const dur = Math.max(0.2, clip.trimEnd - clip.trimStart);
         const inRange = t >= clip.startTime && t < clip.startTime + dur;
         const pitchRate = clip.voiceFx?.pitchShift ? semitonesToRate(clip.voiceFx.pitchShift) : 1;
-        el.playbackRate = pitchRate;
+        if (Math.abs(el.playbackRate - pitchRate) > 0.01) {
+          el.playbackRate = pitchRate;
+        }
         const desiredTime = clip.trimStart + (t - clip.startTime) * pitchRate;
 
-        if (playing && inRange && !clip.muted && !masterMuted) {
+        if (playing && !holdForBuffer && inRange && !clip.muted && !masterMuted) {
           // Compute fade gain envelope + auto-ducking on music
           const local = t - clip.startTime;
           let vol = clip.volume;
@@ -467,13 +495,18 @@ export default function App() {
           }
 
           if (fxNodes) {
+            if (audioCtxRef.current?.state === "suspended") {
+              audioCtxRef.current.resume().catch(() => {});
+            }
             el.volume = 1;
             applyVoiceFxParams(fxNodes, clip.voiceFx, Math.max(0, Math.min(1, vol)));
           } else {
             el.volume = Math.max(0, Math.min(1, vol));
           }
 
-          if (Math.abs(el.currentTime - desiredTime) > 0.3) {
+          // Only seek standalone audio on explicit user jump or significant drift (>0.65s) so it never chops
+          const tol = forceSeek ? 0.05 : 0.65;
+          if (Math.abs(el.currentTime - desiredTime) > tol) {
             try {
               el.currentTime = desiredTime;
             } catch {
@@ -486,24 +519,40 @@ export default function App() {
         }
       });
     },
-    [project.audioClips, assetMap, masterMuted, getAudioCtx]
+    [assetMap, masterMuted, getAudioCtx]
   );
 
   // Sync video element frame time + live voice FX DSP on video audio
+  // Uses VN/Premiere-style slot handoff so smooth playback NEVER repeatedly hard-seeks the decoder
   const syncVideoElements = useCallback(
-    (t: number, playing: boolean) => {
-      const { slots } = computeTimelineLayout(project.clips);
-      const activeSlot = slots.find((s) => t >= s.start && t < s.end);
+    (t: number, playing: boolean, forceSeek = false) => {
+      const { slots } = timelineLayoutRef.current;
+      const activeSlot = slots.find((s) => t >= s.start && t < s.end) || null;
+      const nextSlotId = activeSlot?.clip.id || null;
+      const nextAssetId = activeSlot?.clip.kind === "video" ? activeSlot.clip.assetId : null;
+      const slotChanged = nextSlotId !== activeSlotIdRef.current;
+      const sameSeamlessStream = Boolean(
+        playing &&
+          !forceSeek &&
+          slotChanged &&
+          activeSlot &&
+          activeSlot.clip.kind === "video" &&
+          activeAssetIdRef.current === activeSlot.clip.assetId &&
+          Math.abs(activeSlot.clip.trimStart - activeClipEndSrcRef.current) < 0.08
+      );
+
       for (const [assetId, vid] of mediaCacheRef.current.videos.entries()) {
-        if (activeSlot && activeSlot.clip.assetId === assetId) {
+        if (activeSlot && activeSlot.clip.kind === "video" && activeSlot.clip.assetId === assetId) {
+          const speed = Math.max(0.25, Math.min(4, activeSlot.clip.speed || 1));
           const pitchRate = activeSlot.clip.voiceFx?.pitchShift
             ? semitonesToRate(activeSlot.clip.voiceFx.pitchShift)
             : 1;
-          const desired =
-            activeSlot.clip.trimStart +
-            (t - activeSlot.start) * (activeSlot.clip.speed || 1);
-          vid.muted = masterMuted || activeSlot.clip.muted;
-          vid.playbackRate = (activeSlot.clip.speed || 1) * pitchRate;
+          const desiredRate = speed * pitchRate;
+          const desired = activeSlot.clip.trimStart + (t - activeSlot.start) * speed;
+          const shouldMute = masterMuted || activeSlot.clip.muted;
+
+          if (vid.muted !== shouldMute) vid.muted = shouldMute;
+          if (Math.abs(vid.playbackRate - desiredRate) > 0.01) vid.playbackRate = desiredRate;
 
           let fxNodes = videoGraphRef.current.get(assetId);
           if (!fxNodes && playing && hasActiveVoiceFx(activeSlot.clip.voiceFx)) {
@@ -520,6 +569,9 @@ export default function App() {
           }
 
           if (fxNodes) {
+            if (playing && audioCtxRef.current?.state === "suspended") {
+              audioCtxRef.current.resume().catch(() => {});
+            }
             vid.volume = 1;
             applyVoiceFxParams(
               fxNodes,
@@ -527,35 +579,60 @@ export default function App() {
               Math.max(0, Math.min(1, activeSlot.clip.volume))
             );
           } else {
-            vid.volume = Math.max(0, Math.min(1, activeSlot.clip.volume));
+            const clampedVol = Math.max(0, Math.min(1, activeSlot.clip.volume));
+            if (Math.abs(vid.volume - clampedVol) > 0.01) vid.volume = clampedVol;
           }
 
-          const seekTol = playing ? 0.45 : 0.04;
-          if (Math.abs(vid.currentTime - desired) > seekTol && !vid.seeking) {
+          // Only seek on explicit user scrub/jump, when paused, or entering a NEW non-seamless clip!
+          // Never hard-seek mid-clip while playing — the video decoder itself drives the clock.
+          const needsSeek =
+            forceSeek ||
+            !playing ||
+            (slotChanged && !sameSeamlessStream && Math.abs(vid.currentTime - desired) > 0.12);
+
+          if (needsSeek && !vid.seeking && Math.abs(vid.currentTime - desired) > (playing ? 0.08 : 0.03)) {
             try {
-              vid.currentTime = desired;
+              vid.currentTime = Math.max(0, desired);
             } catch {
               // ignore seek race
             }
           }
-          if (playing && vid.paused) vid.play().catch(() => {});
-          if (!playing && !vid.paused) vid.pause();
+
+          if (playing && vid.paused && !vid.ended) {
+            vid.play().catch(() => {});
+          }
+          if (!playing && !vid.paused) {
+            vid.pause();
+          }
         } else if (!vid.paused) {
           vid.pause();
         }
       }
+
+      if (slotChanged || !playing) {
+        activeSlotIdRef.current = nextSlotId;
+        activeAssetIdRef.current = nextAssetId;
+        activeClipEndSrcRef.current = activeSlot?.clip.trimEnd || 0;
+      }
     },
-    [project.clips, masterMuted, getAudioCtx]
+    [masterMuted, getAudioCtx]
   );
 
-  // Master rAF playback loop
+  // Master rAF playback loop — video-decoder-mastered clock (like VN Editor / Adobe Premiere Pro)
   useEffect(() => {
     if (!isPlaying) {
       playLastTsRef.current = null;
-      syncAudioElements(currentTimeRef.current, false);
-      syncVideoElements(currentTimeRef.current, false);
+      syncAudioElements(currentTimeRef.current, false, false, false);
+      syncVideoElements(currentTimeRef.current, false, false);
       return;
     }
+
+    // Resume audio & kick off active clip immediately when entering play state
+    if (audioCtxRef.current?.state === "suspended") {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    syncVideoElements(currentTimeRef.current, true, false);
+    syncAudioElements(currentTimeRef.current, true, false, false);
 
     let rafId = 0;
     const step = (ts: number) => {
@@ -563,19 +640,78 @@ export default function App() {
       const dt = Math.min(0.1, (ts - playLastTsRef.current) / 1000);
       playLastTsRef.current = ts;
 
-      let next = currentTimeRef.current + dt;
+      const cur = currentTimeRef.current;
+      const { slots } = timelineLayoutRef.current;
+      const activeSlot = slots.find((s) => cur >= s.start && cur < s.end) || null;
+      let next = cur;
+      let holdForBuffer = false;
+      let crossedClipEnd = false;
+
+      if (activeSlot && activeSlot.clip.kind === "video") {
+        const vid = mediaCacheRef.current.videos.get(activeSlot.clip.assetId);
+        const speed = Math.max(0.25, Math.min(4, activeSlot.clip.speed || 1));
+
+        if (vid && vid.readyState >= 2 && !vid.seeking && !vid.paused && !vid.ended) {
+          // Lock timeline directly to the hardware video decoder — ZERO drift, ZERO freeze-seek loops
+          const mapped = activeSlot.start + (vid.currentTime - activeSlot.clip.trimStart) / speed;
+          if (vid.currentTime >= activeSlot.clip.trimEnd - 0.035) {
+            next = activeSlot.end + 0.001;
+            crossedClipEnd = true;
+          } else if (mapped >= activeSlot.start - 0.05) {
+            next = Math.max(activeSlot.start, Math.min(activeSlot.end, mapped));
+          }
+        } else if (vid && vid.ended) {
+          next = activeSlot.end + 0.001;
+          crossedClipEnd = true;
+        } else if (vid && (vid.seeking || vid.readyState < 3)) {
+          // Wait gracefully for decoder buffer instead of racing ahead & breaking voice sync
+          if (vid.paused && vid.readyState >= 2 && !vid.seeking) {
+            vid.play().catch(() => {});
+          }
+          holdForBuffer = true;
+          next = cur;
+        } else {
+          // Video missing/not loaded yet — keep trying to start if ready
+          if (vid && vid.paused && vid.readyState >= 2) {
+            vid.play().catch(() => {});
+          }
+          next = cur + dt;
+        }
+      } else {
+        // Image clip, title card, or extended GIF/audio tail past video end
+        next = cur + dt;
+      }
+
       if (next >= totalDuration) {
         if (loop) {
           next = 0;
+          currentTimeRef.current = 0;
+          activeSlotIdRef.current = null;
+          activeAssetIdRef.current = null;
+          setCurrentTime(0);
+          uiSyncLastMsRef.current = ts;
+          syncVideoElements(0, true, true);
+          syncAudioElements(0, true, true, false);
+          rafId = requestAnimationFrame(step);
+          return;
         } else {
+          currentTimeRef.current = totalDuration;
           setCurrentTime(totalDuration);
           setIsPlaying(false);
           return;
         }
       }
-      setCurrentTime(next);
-      syncAudioElements(next, true);
-      syncVideoElements(next, true);
+
+      currentTimeRef.current = next;
+      syncVideoElements(next, true, false);
+      syncAudioElements(next, true, crossedClipEnd, holdForBuffer);
+
+      // Throttle full React tree updates (~24fps) while PreviewCanvas draws smoothly at 60fps
+      if (crossedClipEnd || ts - uiSyncLastMsRef.current >= 42) {
+        uiSyncLastMsRef.current = ts;
+        setCurrentTime(next);
+      }
+
       rafId = requestAnimationFrame(step);
     };
     rafId = requestAnimationFrame(step);
@@ -585,24 +721,59 @@ export default function App() {
   const handleSeek = useCallback(
     (time: number, continuePlay?: boolean) => {
       const clamped = Math.max(0, Math.min(totalDuration, time));
-      const shouldPlay = continuePlay !== undefined ? continuePlay : isPlaying;
+      const shouldPlay = continuePlay !== undefined ? continuePlay : isPlayingRef.current;
       currentTimeRef.current = clamped;
       playLastTsRef.current = null;
+      uiSyncLastMsRef.current = performance.now();
+      activeSlotIdRef.current = null;
+      activeAssetIdRef.current = null;
+      if (shouldPlay && audioCtxRef.current?.state === "suspended") {
+        audioCtxRef.current.resume().catch(() => {});
+      }
       setCurrentTime(clamped);
-      syncAudioElements(clamped, shouldPlay);
-      syncVideoElements(clamped, shouldPlay);
-      setCacheVersion((v) => v + 1);
-      if (continuePlay && !isPlaying) {
+      syncVideoElements(clamped, shouldPlay, true);
+      syncAudioElements(clamped, shouldPlay, true, false);
+      if (!shouldPlay) setCacheVersion((v) => v + 1);
+      if (continuePlay && !isPlayingRef.current) {
         setIsPlaying(true);
       }
     },
-    [totalDuration, isPlaying, syncAudioElements, syncVideoElements]
+    [totalDuration, syncAudioElements, syncVideoElements]
   );
+
+  // Synchronous user-gesture play/pause toggle so browsers immediately unlock crisp voice & audio
+  const handleTogglePlay = useCallback(() => {
+    const willPlay = !isPlayingRef.current;
+    if (willPlay) {
+      let startAt = currentTimeRef.current;
+      if (startAt >= totalDuration - 0.05) {
+        startAt = 0;
+        currentTimeRef.current = 0;
+        setCurrentTime(0);
+        activeSlotIdRef.current = null;
+        activeAssetIdRef.current = null;
+      }
+      // Unlock AudioContext + active <video> synchronously inside the click/Space gesture
+      if (audioCtxRef.current?.state === "suspended") {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      playLastTsRef.current = null;
+      uiSyncLastMsRef.current = 0;
+      syncVideoElements(startAt, true, false);
+      syncAudioElements(startAt, true, false, false);
+    } else {
+      syncVideoElements(currentTimeRef.current, false, false);
+      syncAudioElements(currentTimeRef.current, false, false, false);
+    }
+    setIsPlaying(willPlay);
+  }, [totalDuration, syncVideoElements, syncAudioElements]);
 
   const handlePreviewTrimFrame = useCallback(
     (assetId: string, sourceTimeSec: number, timelineTimeSec: number) => {
       const clampedTl = Math.max(0, Math.min(totalDuration + 1, timelineTimeSec));
       currentTimeRef.current = clampedTl;
+      activeSlotIdRef.current = null;
+      activeAssetIdRef.current = null;
       setCurrentTime(clampedTl);
       const vid = mediaCacheRef.current.videos.get(assetId);
       if (vid) {
@@ -1682,7 +1853,7 @@ export default function App() {
 
       if (e.code === "Space") {
         e.preventDefault();
-        setIsPlaying((p) => !p);
+        handleTogglePlay();
       } else if (e.key.toLowerCase() === "s" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         handleSplitAtPlayhead();
@@ -1712,6 +1883,7 @@ export default function App() {
   }, [
     activeView,
     exportModal,
+    handleTogglePlay,
     handleSplitAtPlayhead,
     handleDeleteSelected,
     handleCopySelected,
@@ -1799,6 +1971,7 @@ export default function App() {
             <PreviewCanvas
               project={project}
               currentTime={currentTime}
+              currentTimeRef={currentTimeRef}
               totalDuration={totalDuration}
               isPlaying={isPlaying}
               loop={loop}
@@ -1811,7 +1984,7 @@ export default function App() {
               onUpdateSticker={handleUpdateSticker}
               onUpdateText={handleUpdateText}
               onDeleteSelected={handleDeleteSelected}
-              onTogglePlay={() => setIsPlaying((p) => !p)}
+              onTogglePlay={handleTogglePlay}
               onSeek={handleSeek}
               onToggleLoop={() => setLoop((l) => !l)}
               onToggleMute={() => setMasterMuted((m) => !m)}

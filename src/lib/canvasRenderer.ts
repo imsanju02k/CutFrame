@@ -12,6 +12,7 @@ export interface MediaElementCache {
   images: Map<string, HTMLImageElement>;
   videos: Map<string, HTMLVideoElement>;
   lastFrames?: Map<string, HTMLCanvasElement>;
+  lastSnapshotMs?: Map<string, number>;
   chromaScratch?: HTMLCanvasElement;
   frameScratch?: HTMLCanvasElement;
 }
@@ -294,9 +295,15 @@ function applyChromaKey(
 function snapshotVideoFrame(
   assetId: string,
   vid: HTMLVideoElement,
-  cache: MediaElementCache
+  cache: MediaElementCache,
+  force = false
 ): void {
   if (!vid.videoWidth || !vid.videoHeight) return;
+  const now = performance.now();
+  if (!cache.lastSnapshotMs) cache.lastSnapshotMs = new Map();
+  const prev = cache.lastSnapshotMs.get(assetId) || 0;
+  if (!force && now - prev < 450) return;
+  cache.lastSnapshotMs.set(assetId, now);
   try {
     if (!cache.lastFrames) cache.lastFrames = new Map();
     let c = cache.lastFrames.get(assetId);
@@ -320,11 +327,12 @@ function snapshotVideoFrame(
 
 function getSourceElement(
   assetId: string,
-  cache: MediaElementCache
+  cache: MediaElementCache,
+  skipSnapshot = false
 ): HTMLImageElement | HTMLVideoElement | HTMLCanvasElement | null {
   const vid = cache.videos.get(assetId);
   if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
-    snapshotVideoFrame(assetId, vid, cache);
+    if (!skipSnapshot) snapshotVideoFrame(assetId, vid, cache);
     return vid;
   }
   const fallbackFrame = cache.lastFrames?.get(assetId);
@@ -341,9 +349,10 @@ function drawClipToContext(
   w: number,
   h: number,
   cache: MediaElementCache,
-  isExport: boolean
+  isExport: boolean,
+  skipSnapshot = false
 ) {
-  const src = getSourceElement(clip.assetId, cache);
+  const src = getSourceElement(clip.assetId, cache, skipSnapshot);
   if (!src) {
     ctx.fillStyle = "#14161D";
     ctx.fillRect(0, 0, w, h);
@@ -367,7 +376,7 @@ function drawClipToContext(
   // If chroma key enabled, render background first, then keyed subject
   if (clip.chromaKey?.enabled) {
     if (clip.chromaKey.bgMode === "asset" && clip.chromaKey.bgAssetId) {
-      const bgEl = getSourceElement(clip.chromaKey.bgAssetId, cache);
+      const bgEl = getSourceElement(clip.chromaKey.bgAssetId, cache, skipSnapshot);
       if (bgEl) {
         drawFitted(ctx, bgEl, w, h, "cover", 1 + clipProgress * 0.03, 0);
       } else {
@@ -379,15 +388,17 @@ function drawClipToContext(
       ctx.fillRect(0, 0, w, h);
     }
 
-    ctx.filter = buildFilterString(clip.filters);
+    const filterStr = buildFilterString(clip.filters);
+    if (filterStr !== "none") ctx.filter = filterStr;
     const keyed = applyChromaKey(src, clip.chromaKey, cache, isExport ? 1600 : 960);
     drawFitted(ctx, keyed, w, h, clip.fit, motionScale, motionOffsetX);
+    if (filterStr !== "none") ctx.filter = "none";
   } else {
-    ctx.filter = buildFilterString(clip.filters);
+    const filterStr = buildFilterString(clip.filters);
+    if (filterStr !== "none") ctx.filter = filterStr;
     drawFitted(ctx, src, w, h, clip.fit, motionScale, motionOffsetX);
+    if (filterStr !== "none") ctx.filter = "none";
   }
-
-  ctx.filter = "none";
 
   // Subtle vignette overlay
   if (clip.filters.vignette > 0) {
@@ -646,7 +657,8 @@ export function renderFrameToCanvas(
   width: number,
   height: number,
   cache: MediaElementCache,
-  isExport = false
+  isExport = false,
+  skipSnapshot = false
 ): void {
   ctx.save();
   ctx.fillStyle = project.backgroundColor || "#0D0E12";
@@ -685,61 +697,61 @@ export function renderFrameToCanvas(
 
     if (slot.clip.transitionIn === "dip") {
       if (tp < 0.5) {
-        drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport);
+        drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport, skipSnapshot);
         ctx.fillStyle = `rgba(0,0,0,${(tp * 2).toFixed(3)})`;
         ctx.fillRect(0, 0, width, height);
       } else {
-        drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport);
+        drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport, skipSnapshot);
         ctx.fillStyle = `rgba(0,0,0,${((1 - tp) * 2).toFixed(3)})`;
         ctx.fillRect(0, 0, width, height);
       }
     } else if (slot.clip.transitionIn === "fade") {
-      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport);
+      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport, skipSnapshot);
       ctx.save();
       ctx.globalAlpha = ease;
-      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport);
+      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport, skipSnapshot);
       ctx.restore();
     } else if (slot.clip.transitionIn === "slide-left") {
       ctx.save();
       ctx.translate(-ease * width, 0);
-      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport);
+      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport, skipSnapshot);
       ctx.restore();
 
       ctx.save();
       ctx.translate((1 - ease) * width, 0);
-      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport);
+      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport, skipSnapshot);
       ctx.restore();
     } else if (slot.clip.transitionIn === "slide-right") {
       ctx.save();
       ctx.translate(ease * width, 0);
-      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport);
+      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport, skipSnapshot);
       ctx.restore();
 
       ctx.save();
       ctx.translate(-(1 - ease) * width, 0);
-      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport);
+      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport, skipSnapshot);
       ctx.restore();
     } else if (slot.clip.transitionIn === "zoom") {
-      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport);
+      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport, skipSnapshot);
       ctx.save();
       ctx.globalAlpha = ease;
       ctx.translate(width / 2, height / 2);
       const z = 1.28 - ease * 0.28;
       ctx.scale(z, z);
       ctx.translate(-width / 2, -height / 2);
-      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport);
+      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport, skipSnapshot);
       ctx.restore();
     } else if (slot.clip.transitionIn === "wipe") {
-      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport);
+      drawClipToContext(ctx, prevSlot.clip, 1, width, height, cache, isExport, skipSnapshot);
       ctx.save();
       ctx.beginPath();
       ctx.rect(0, 0, width * ease, height);
       ctx.clip();
-      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport);
+      drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport, skipSnapshot);
       ctx.restore();
     }
   } else {
-    drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport);
+    drawClipToContext(ctx, slot.clip, progress, width, height, cache, isExport, skipSnapshot);
   }
 
   // Render active text & caption overlays (zero watermark!)

@@ -32,6 +32,7 @@ import { formatTimecode } from "../lib/storage";
 interface PreviewCanvasProps {
   project: EditorProject;
   currentTime: number;
+  currentTimeRef?: React.MutableRefObject<number>;
   totalDuration: number;
   isPlaying: boolean;
   loop: boolean;
@@ -63,6 +64,7 @@ interface ActiveDragState {
 export default function PreviewCanvas({
   project,
   currentTime,
+  currentTimeRef,
   totalDuration,
   isPlaying,
   loop,
@@ -84,6 +86,8 @@ export default function PreviewCanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const projectRef = useRef(project);
+  projectRef.current = project;
   const [showGuides, setShowGuides] = useState(false);
   const [snapX, setSnapX] = useState(false);
   const [snapY, setSnapY] = useState(false);
@@ -92,17 +96,41 @@ export default function PreviewCanvas({
   const dims = getDimensionsForAspect(project.aspectRatio, 1280);
   const aspectMeta = ASPECT_RATIO_DIMS[project.aspectRatio];
 
+  // Render immediately when paused, seeking, editing, or resizing
   useEffect(() => {
+    if (isPlaying) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (canvas.width !== dims.width || canvas.height !== dims.height) {
       canvas.width = dims.width;
       canvas.height = dims.height;
     }
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) return;
-    renderFrameToCanvas(ctx, project, currentTime, dims.width, dims.height, mediaCache, false);
-  }, [project, currentTime, dims.width, dims.height, mediaCache, cacheVersion]);
+    renderFrameToCanvas(ctx, project, currentTime, dims.width, dims.height, mediaCache, false, false);
+  }, [isPlaying, project, currentTime, dims.width, dims.height, mediaCache, cacheVersion]);
+
+  // Direct 60fps rAF canvas loop while playing — decoupled from React re-renders for VN/Premiere smoothness
+  useEffect(() => {
+    if (!isPlaying) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    if (canvas.width !== dims.width || canvas.height !== dims.height) {
+      canvas.width = dims.width;
+      canvas.height = dims.height;
+    }
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) return;
+
+    let rafId = 0;
+    const draw = () => {
+      const t = currentTimeRef ? currentTimeRef.current : currentTime;
+      renderFrameToCanvas(ctx, projectRef.current, t, dims.width, dims.height, mediaCache, false, true);
+      rafId = requestAnimationFrame(draw);
+    };
+    rafId = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, dims.width, dims.height, mediaCache, currentTimeRef]);
 
   const handleFullscreen = () => {
     const el = containerRef.current;

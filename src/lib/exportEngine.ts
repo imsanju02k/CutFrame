@@ -184,6 +184,7 @@ export async function exportProjectVideo(
     images: cache.images,
     videos: new Map(),
     lastFrames: new Map(),
+    lastSnapshotMs: new Map(),
   };
 
   let recorder: MediaRecorder | null = null;
@@ -509,7 +510,42 @@ export async function exportProjectVideo(
         const now = performance.now();
         const dt = Math.min(0.1, (now - lastPerf) / 1000);
         lastPerf = now;
-        timelineTime = Math.min(totalDuration, timelineTime + dt);
+
+        const currentSlotIdx = slots.findIndex(
+          (s) => timelineTime >= s.start && timelineTime < s.end
+        );
+        const currentSlot = currentSlotIdx >= 0 ? slots[currentSlotIdx] : null;
+
+        // Video-decoder-mastered export clock: never race ahead or hard-seek mid-clip
+        if (currentSlot && currentSlot.clip.kind === "video") {
+          const entry = exportVideoEntries.get(currentSlot.clip.assetId);
+          const vid = entry?.video;
+          const speed = Math.max(0.25, Math.min(4, currentSlot.clip.speed || 1));
+
+          if (vid && vid.readyState >= 2 && !vid.seeking && !vid.paused && !vid.ended) {
+            const mapped =
+              currentSlot.start + (vid.currentTime - currentSlot.clip.trimStart) / speed;
+            if (vid.currentTime >= currentSlot.clip.trimEnd - 0.035) {
+              timelineTime = currentSlot.end + 0.001;
+            } else if (mapped >= currentSlot.start - 0.05) {
+              timelineTime = Math.max(currentSlot.start, Math.min(currentSlot.end, mapped));
+            }
+          } else if (vid && vid.ended) {
+            timelineTime = currentSlot.end + 0.001;
+          } else if (vid && (vid.seeking || vid.readyState < 3)) {
+            // Hold timeline briefly while buffering so picture and embedded voice stay 100% locked
+            if (vid.paused && vid.readyState >= 2 && !vid.seeking) {
+              vid.play().catch(() => {});
+            }
+          } else {
+            if (vid && vid.paused && vid.readyState >= 2) {
+              vid.play().catch(() => {});
+            }
+            timelineTime = Math.min(totalDuration, timelineTime + dt);
+          }
+        } else {
+          timelineTime = Math.min(totalDuration, timelineTime + dt);
+        }
 
         const slotIdx = slots.findIndex((s) => timelineTime >= s.start && timelineTime < s.end);
         const activeSlot = slotIdx >= 0 ? slots[slotIdx] : null;
@@ -518,28 +554,11 @@ export async function exportProjectVideo(
           activateSlot(slotIdx);
         }
 
-        // Gentle drift lock only when video truly drifts >0.45s (never stutters normal playback)
-        if (activeSlot && activeSlot.clip.kind === "video") {
-          const entry = exportVideoEntries.get(activeSlot.clip.assetId);
-          if (entry) {
-            const vid = entry.video;
-            const speed = Math.max(0.25, Math.min(4, activeSlot.clip.speed || 1));
-            const desiredSrc =
-              activeSlot.clip.trimStart + (timelineTime - activeSlot.start) * speed;
-            if (vid.paused && vid.readyState >= 2) {
-              vid.play().catch(() => {});
-            }
-            if (!vid.seeking && Math.abs(vid.currentTime - desiredSrc) > 0.45) {
-              try {
-                vid.currentTime = desiredSrc;
-              } catch {
-                // ignore
-              }
-            }
-          }
+        if (audioCtx && audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
         }
 
-        renderFrameToCanvas(ctx, project, timelineTime, width, height, exportCache, true);
+        renderFrameToCanvas(ctx, project, timelineTime, width, height, exportCache, true, true);
 
         if (now - lastProgressUiMs > 180) {
           lastProgressUiMs = now;
