@@ -61,6 +61,75 @@ function drawStarburst(
   ctx.fill();
 }
 
+export function getStickerBaseSize(
+  sticker: StickerOverlay,
+  cache: MediaElementCache
+): { w: number; h: number } {
+  if (sticker.presetId === "custom" && sticker.assetId) {
+    const img = cache.images.get(sticker.assetId);
+    const vid = cache.videos.get(sticker.assetId);
+    const el = vid && vid.readyState >= 2 ? vid : img && img.complete ? img : null;
+    if (el) {
+      const sw = el instanceof HTMLVideoElement ? el.videoWidth || 260 : el.naturalWidth || 260;
+      const sh = el instanceof HTMLVideoElement ? el.videoHeight || 260 : el.naturalHeight || 260;
+      const maxDim = 260;
+      const ratio = sh > 0 ? sw / sh : 1;
+      return {
+        w: ratio >= 1 ? maxDim : maxDim * ratio,
+        h: ratio >= 1 ? maxDim / ratio : maxDim,
+      };
+    }
+    return { w: 260, h: 260 };
+  }
+
+  switch (sticker.presetId) {
+    case "subscribe":
+      return { w: 410, h: 98 };
+    case "like-bell":
+      return { w: 378, h: 98 };
+    case "thanks":
+      return { w: 568, h: 160 };
+    case "follow":
+      return { w: 428, h: 96 };
+    case "link-bio":
+      return { w: 348, h: 94 };
+    case "comment":
+      return { w: 418, h: 118 };
+    case "mind-blown":
+      return { w: 420, h: 420 };
+    case "ship-it":
+      return { w: 358, h: 108 };
+    case "big-w":
+      return { w: 310, h: 310 };
+    case "wait-what":
+      return { w: 398, h: 112 };
+    case "plot-twist":
+      return { w: 468, h: 104 };
+    case "no-cap":
+      return { w: 378, h: 100 };
+    case "buffering":
+      return { w: 358, h: 112 };
+    case "error-404":
+      return { w: 418, h: 120 };
+    default:
+      return { w: 280, h: 120 };
+  }
+}
+
+export function getStickerPercentBox(
+  sticker: StickerOverlay,
+  canvasW: number,
+  canvasH: number,
+  cache: MediaElementCache
+): { widthPct: number; heightPct: number } {
+  const base = getStickerBaseSize(sticker, cache);
+  const unit = (canvasH / 1080) * (sticker.scale || 1);
+  return {
+    widthPct: Math.max(4, ((base.w * unit) / canvasW) * 100),
+    heightPct: Math.max(4, ((base.h * unit) / canvasH) * 100),
+  };
+}
+
 export function drawStickerOverlay(
   ctx: CanvasRenderingContext2D,
   sticker: StickerOverlay,

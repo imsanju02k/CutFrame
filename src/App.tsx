@@ -1641,6 +1641,12 @@ export default function App() {
               masterMuted={masterMuted}
               mediaCache={mediaCacheRef.current}
               cacheVersion={cacheVersion}
+              selected={selected}
+              onSelect={setSelected}
+              onBeforeOverlayTransform={pushUndoSnapshot}
+              onUpdateSticker={handleUpdateSticker}
+              onUpdateText={handleUpdateText}
+              onDeleteSelected={handleDeleteSelected}
               onTogglePlay={() => setIsPlaying((p) => !p)}
               onSeek={handleSeek}
               onToggleLoop={() => setLoop((l) => !l)}

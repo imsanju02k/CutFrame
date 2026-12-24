@@ -607,6 +607,18 @@ export default function InspectorPanel({
             )}
 
             <div className="space-y-2.5 border-t border-[#20242E] pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[10px] text-[#64748B] leading-snug">
+                  Drag, resize corners, or rotate directly on the preview screen.
+                </p>
+                <button
+                  onClick={() => onUpdateSticker(selectedSticker.id, { x: 50, y: 50, rotation: 0 })}
+                  className="shrink-0 px-2 py-1 rounded bg-[#191C25] hover:bg-[#232836] border border-[#2A2F3D] text-[10px] font-semibold text-[#E2E8F0]"
+                >
+                  Center
+                </button>
+              </div>
+
               <div>
                 <div className="flex justify-between text-[11px] mb-1">
                   <span className="text-[#94A3B8]">Scale</span>
@@ -616,8 +628,8 @@ export default function InspectorPanel({
                 </div>
                 <input
                   type="range"
-                  min={0.35}
-                  max={2.2}
+                  min={0.2}
+                  max={3.5}
                   step={0.05}
                   value={selectedSticker.scale}
                   onChange={(e) =>
@@ -631,13 +643,14 @@ export default function InspectorPanel({
                 <div className="flex justify-between text-[11px] mb-1">
                   <span className="text-[#94A3B8]">Horizontal (X)</span>
                   <span className="font-mono tabular-nums text-white">
-                    {selectedSticker.x}%
+                    {Math.round(selectedSticker.x)}%
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={10}
-                  max={90}
+                  min={0}
+                  max={100}
+                  step={0.5}
                   value={selectedSticker.x}
                   onChange={(e) =>
                     onUpdateSticker(selectedSticker.id, { x: Number(e.target.value) })
@@ -650,13 +663,14 @@ export default function InspectorPanel({
                 <div className="flex justify-between text-[11px] mb-1">
                   <span className="text-[#94A3B8]">Vertical (Y)</span>
                   <span className="font-mono tabular-nums text-white">
-                    {selectedSticker.y}%
+                    {Math.round(selectedSticker.y)}%
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={10}
-                  max={90}
+                  min={0}
+                  max={100}
+                  step={0.5}
                   value={selectedSticker.y}
                   onChange={(e) =>
                     onUpdateSticker(selectedSticker.id, { y: Number(e.target.value) })
@@ -669,13 +683,13 @@ export default function InspectorPanel({
                 <div className="flex justify-between text-[11px] mb-1">
                   <span className="text-[#94A3B8]">Rotation</span>
                   <span className="font-mono tabular-nums text-white">
-                    {selectedSticker.rotation}°
+                    {Math.round(selectedSticker.rotation)}°
                   </span>
                 </div>
                 <input
                   type="range"
-                  min={-30}
-                  max={30}
+                  min={-180}
+                  max={180}
                   value={selectedSticker.rotation}
                   onChange={(e) =>
                     onUpdateSticker(selectedSticker.id, { rotation: Number(e.target.value) })
