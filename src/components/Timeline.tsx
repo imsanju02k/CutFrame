@@ -2,8 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Copy,
   Film,
+  GripVertical,
   Mic,
   Music2,
   Redo2,
@@ -45,6 +48,9 @@ interface TimelineProps {
   onUndo: () => void;
   onRedo: () => void;
   onMoveClip: (clipId: string, dir: -1 | 1) => void;
+  onReorderClip: (clipId: string, insertIndex: number) => void;
+  onInsertAssetAtIndex: (assetId: string, insertIndex: number) => void;
+  onDropLocalFiles: (files: FileList | null) => void;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
   onUpdateText: (textId: string, patch: Partial<TextOverlay>) => void;
   onUpdateAudio: (audioId: string, patch: Partial<AudioClip>) => void;
@@ -67,12 +73,17 @@ export default function Timeline({
   onUndo,
   onRedo,
   onMoveClip,
+  onReorderClip,
+  onInsertAssetAtIndex,
+  onDropLocalFiles,
   onUpdateClip,
   onUpdateText,
   onUpdateAudio,
   onUpdateSticker,
 }: TimelineProps) {
   const [pxPerSec, setPxPerSec] = useState(68);
+  const [draggingClipId, setDraggingClipId] = useState<string | null>(null);
+  const [dropInsertIdx, setDropInsertIdx] = useState<number | null>(null);
   const trackAreaRef = useRef<HTMLDivElement>(null);
   const lastAutoFitRef = useRef<number>(0);
 
@@ -405,22 +416,128 @@ export default function Timeline({
               })}
             </div>
 
-            {/* Video Track */}
-            <div className="h-14 relative border-b border-[#1A1D26]">
+            {/* Video Track — supports drag-and-drop to Front, Middle, or Back */}
+            <div
+              onDragOver={(e) => {
+                const types = Array.from(e.dataTransfer.types || []);
+                const accepts =
+                  Boolean(draggingClipId) ||
+                  types.includes("application/x-cutframe-clip") ||
+                  types.includes("application/x-cutframe-asset") ||
+                  types.includes("Files");
+                if (!accepts) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect =
+                  draggingClipId || types.includes("application/x-cutframe-clip")
+                    ? "move"
+                    : "copy";
+
+                const el = trackAreaRef.current;
+                if (!el) return;
+                const rect = el.getBoundingClientRect();
+                const x = e.clientX - rect.left + el.scrollLeft;
+
+                let idx = slots.length;
+                for (let i = 0; i < slots.length; i++) {
+                  const s = slots[i];
+                  const midX = (s.start + s.duration / 2) * pxPerSec;
+                  if (x < midX) {
+                    idx = i;
+                    break;
+                  }
+                }
+                setDropInsertIdx(idx);
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setDropInsertIdx(null);
+                }
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const targetIdx = dropInsertIdx ?? slots.length;
+                const clipId =
+                  e.dataTransfer.getData("application/x-cutframe-clip") || draggingClipId;
+                const assetId = e.dataTransfer.getData("application/x-cutframe-asset");
+
+                if (clipId) {
+                  onReorderClip(clipId, targetIdx);
+                } else if (assetId) {
+                  onInsertAssetAtIndex(assetId, targetIdx);
+                } else if (e.dataTransfer.files?.length) {
+                  onDropLocalFiles(e.dataTransfer.files);
+                }
+
+                setDraggingClipId(null);
+                setDropInsertIdx(null);
+              }}
+              className={`h-14 relative border-b border-[#1A1D26] transition-colors ${
+                dropInsertIdx !== null ? "bg-[#14B8A6]/8" : ""
+              }`}
+            >
+              {/* Visual Front / Middle / Back drop indicator */}
+              {dropInsertIdx !== null && (() => {
+                const indicatorX =
+                  dropInsertIdx === 0
+                    ? 2
+                    : dropInsertIdx >= slots.length
+                    ? slots.length > 0
+                      ? slots[slots.length - 1].end * pxPerSec
+                      : 2
+                    : slots[dropInsertIdx].start * pxPerSec;
+                const label =
+                  dropInsertIdx === 0
+                    ? "Front"
+                    : dropInsertIdx >= slots.length
+                    ? "Back"
+                    : `Mid #${dropInsertIdx + 1}`;
+                return (
+                  <div
+                    style={{ left: Math.max(0, indicatorX - 2) }}
+                    className="absolute top-0 bottom-0 w-[4px] bg-[#2DD4BF] shadow-[0_0_14px_rgba(45,212,191,0.9)] z-40 pointer-events-none"
+                  >
+                    <span className="absolute -top-5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#14B8A6] text-[#041412] text-[9px] font-bold uppercase tracking-wide whitespace-nowrap shadow">
+                      {label}
+                    </span>
+                  </div>
+                );
+              })()}
+
+              {slots.length === 0 && dropInsertIdx === null && (
+                <div className="h-full px-4 flex items-center text-[11px] text-[#64748B] pointer-events-none">
+                  Drag video or image clips here (front, middle, or back)
+                </div>
+              )}
+
               {slots.map(({ clip, start, duration }, idx) => {
                 const isSel = selected?.type === "clip" && selected.id === clip.id;
+                const isDragging = draggingClipId === clip.id;
                 const asset = assets.get(clip.assetId);
                 const width = Math.max(46, duration * pxPerSec - 2);
                 return (
                   <div
                     key={clip.id}
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData("application/x-cutframe-clip", clip.id);
+                      e.dataTransfer.setData("text/plain", clip.id);
+                      e.dataTransfer.effectAllowed = "move";
+                      setDraggingClipId(clip.id);
+                    }}
+                    onDragEnd={() => {
+                      setDraggingClipId(null);
+                      setDropInsertIdx(null);
+                    }}
                     onClick={() => onSelect({ type: "clip", id: clip.id })}
                     style={{
                       left: start * pxPerSec,
                       width,
                     }}
-                    className={`group absolute top-1.5 bottom-1.5 rounded-lg overflow-hidden cursor-pointer bg-[#14302E] ${
-                      isSel
+                    title="Drag left/right to move clip to Front, Middle, or Back"
+                    className={`group absolute top-1.5 bottom-1.5 rounded-lg overflow-hidden cursor-grab active:cursor-grabbing bg-[#14302E] transition-opacity ${
+                      isDragging
+                        ? "opacity-40 ring-2 ring-[#2DD4BF]/70 z-30"
+                        : isSel
                         ? "ring-2 ring-[#14B8A6] z-10"
                         : "border border-[#14B8A6]/45 hover:border-[#14B8A6]"
                     }`}
@@ -430,15 +547,17 @@ export default function Timeline({
                       <img
                         src={asset.url}
                         alt=""
+                        draggable={false}
                         referrerPolicy="no-referrer"
-                        className="absolute inset-0 w-full h-full object-cover opacity-55"
+                        className="absolute inset-0 w-full h-full object-cover opacity-55 pointer-events-none"
                       />
                     )}
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent" />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent pointer-events-none" />
 
-                    {/* Label */}
+                    {/* Label + Drag Grip */}
                     <div className="relative z-10 h-full px-2.5 py-1 flex flex-col justify-between pointer-events-none">
-                      <div className="flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-1 min-w-0">
+                        <GripVertical className="w-3 h-3 text-[#99F6E4]/70 shrink-0" />
                         <span className="text-[11px] font-semibold text-white truncate">
                           {clip.name}
                         </span>
@@ -449,16 +568,27 @@ export default function Timeline({
                       </span>
                     </div>
 
-                    {/* Reorder buttons when selected */}
+                    {/* Quick Front / Left / Right / Back buttons when selected */}
                     {isSel && (
-                      <div className="absolute top-1 right-3 z-20 flex items-center gap-0.5">
+                      <div className="absolute top-1 right-2.5 z-20 flex items-center gap-0.5">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onReorderClip(clip.id, 0);
+                          }}
+                          disabled={idx === 0}
+                          className="p-0.5 rounded bg-black/75 text-white hover:bg-[#14B8A6] hover:text-black disabled:opacity-30"
+                          title="Send to front"
+                        >
+                          <ChevronsLeft className="w-3 h-3" />
+                        </button>
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
                             onMoveClip(clip.id, -1);
                           }}
                           disabled={idx === 0}
-                          className="p-0.5 rounded bg-black/70 text-white hover:bg-[#14B8A6] hover:text-black disabled:opacity-30"
+                          className="p-0.5 rounded bg-black/75 text-white hover:bg-[#14B8A6] hover:text-black disabled:opacity-30"
                           title="Move left"
                         >
                           <ChevronLeft className="w-3 h-3" />
@@ -469,21 +599,36 @@ export default function Timeline({
                             onMoveClip(clip.id, 1);
                           }}
                           disabled={idx === slots.length - 1}
-                          className="p-0.5 rounded bg-black/70 text-white hover:bg-[#14B8A6] hover:text-black disabled:opacity-30"
+                          className="p-0.5 rounded bg-black/75 text-white hover:bg-[#14B8A6] hover:text-black disabled:opacity-30"
                           title="Move right"
                         >
                           <ChevronRight className="w-3 h-3" />
                         </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onReorderClip(clip.id, slots.length);
+                          }}
+                          disabled={idx === slots.length - 1}
+                          className="p-0.5 rounded bg-black/75 text-white hover:bg-[#14B8A6] hover:text-black disabled:opacity-30"
+                          title="Send to back"
+                        >
+                          <ChevronsRight className="w-3 h-3" />
+                        </button>
                       </div>
                     )}
 
-                    {/* Left & Right trim handles */}
+                    {/* Left & Right trim handles (draggable=false prevents accidental reorder while trimming) */}
                     <div
+                      draggable={false}
+                      onDragStart={(e) => e.preventDefault()}
                       onPointerDown={(e) => startTrimClip(e, clip, "left")}
                       className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-[#14B8A6] z-20"
                       title="Drag to trim start"
                     />
                     <div
+                      draggable={false}
+                      onDragStart={(e) => e.preventDefault()}
                       onPointerDown={(e) => startTrimClip(e, clip, "right")}
                       className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-[#14B8A6] z-20"
                       title="Drag to trim end"

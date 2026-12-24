@@ -500,7 +500,14 @@ export default function AssetSidebar({
                   {visualAssets.map((asset) => (
                     <div
                       key={asset.id}
-                      className="group relative rounded-lg overflow-hidden bg-[#191C25] border border-[#262A36] hover:border-[#14B8A6]/70 transition-colors"
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData("application/x-cutframe-asset", asset.id);
+                        e.dataTransfer.setData("text/plain", asset.id);
+                        e.dataTransfer.effectAllowed = "copy";
+                      }}
+                      title="Drag onto the timeline (front, middle, or back)"
+                      className="group relative rounded-lg overflow-hidden bg-[#191C25] border border-[#262A36] hover:border-[#14B8A6]/70 transition-colors cursor-grab active:cursor-grabbing"
                     >
                       <div className="aspect-video w-full bg-[#0E1015] relative overflow-hidden">
                         {asset.kind === "image" && asset.url ? (

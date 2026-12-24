@@ -1003,6 +1003,53 @@ export default function App() {
     });
   };
 
+  const handleReorderClip = (clipId: string, insertIndex: number) => {
+    const fromIdx = project.clips.findIndex((c) => c.id === clipId);
+    if (fromIdx === -1) return;
+    const adjusted = fromIdx < insertIndex ? insertIndex - 1 : insertIndex;
+    const clamped = Math.max(0, Math.min(project.clips.length - 1, adjusted));
+    if (clamped === fromIdx) return;
+
+    mutateProject((p) => {
+      const idx = p.clips.findIndex((c) => c.id === clipId);
+      if (idx === -1) return p;
+      const next = [...p.clips];
+      const [moved] = next.splice(idx, 1);
+      const adj = idx < insertIndex ? insertIndex - 1 : insertIndex;
+      const target = Math.max(0, Math.min(next.length, adj));
+      next.splice(target, 0, moved);
+      return { ...p, clips: next };
+    });
+    setSelected({ type: "clip", id: clipId });
+    const posLabel =
+      clamped === 0
+        ? "front"
+        : clamped >= project.clips.length - 1
+        ? "back"
+        : "middle";
+    notify(`Moved clip to ${posLabel} of timeline`);
+  };
+
+  const handleInsertAssetAtIndex = (assetId: string, insertIndex: number) => {
+    const asset = assetMap.get(assetId);
+    if (!asset || asset.kind === "audio") return;
+    const newClip = createClipFromAsset({ ...asset, kind: asset.kind });
+    mutateProject((p) => {
+      const next = [...p.clips];
+      const clamped = Math.max(0, Math.min(next.length, insertIndex));
+      next.splice(clamped, 0, newClip);
+      return { ...p, clips: next };
+    });
+    setSelected({ type: "clip", id: newClip.id });
+    const posLabel =
+      insertIndex === 0
+        ? "front"
+        : insertIndex >= project.clips.length
+        ? "back"
+        : "middle";
+    notify(`Inserted "${asset.name}" at ${posLabel}`);
+  };
+
   const handleApplyTransitionAll = (transition: TransitionType) => {
     mutateProject((p) => ({
       ...p,
@@ -1339,6 +1386,9 @@ export default function App() {
             onUndo={handleUndo}
             onRedo={handleRedo}
             onMoveClip={handleMoveClip}
+            onReorderClip={handleReorderClip}
+            onInsertAssetAtIndex={handleInsertAssetAtIndex}
+            onDropLocalFiles={(files) => void handleUploadMedia(files)}
             onUpdateClip={handleUpdateClip}
             onUpdateText={handleUpdateText}
             onUpdateAudio={handleUpdateAudio}
