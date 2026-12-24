@@ -153,6 +153,13 @@ export default function App() {
 
   const totalDuration = useMemo(() => getProjectDuration(project), [project]);
 
+  useEffect(() => {
+    if (currentTimeRef.current > totalDuration) {
+      currentTimeRef.current = totalDuration;
+      setCurrentTime(totalDuration);
+    }
+  }, [totalDuration]);
+
   const notify = useCallback((msg: string, tone: "ok" | "error" = "ok") => {
     setToast({ msg, tone });
     window.setTimeout(() => {

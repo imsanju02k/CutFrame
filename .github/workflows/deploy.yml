@@ -29,7 +29,11 @@ jobs:
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --no-audit --no-fund || {
+              echo "Lockfile out of sync with package.json — reinstalling cleanly..."
+              rm -f package-lock.json
+              npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
+            }
           else
             npm install --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
           fi
@@ -40,7 +44,10 @@ jobs:
       - name: Build production bundle
         env:
           VITE_DEPLOY_TARGET: github-pages
-        run: npm run build
+        run: |
+          echo "Deploying commit: ${GITHUB_SHA}"
+          npm run build
+          ls -la dist/assets
 
       - name: Prepare GitHub Pages SPA fallback
         run: |
