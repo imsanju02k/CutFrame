@@ -4,11 +4,14 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  ClipboardCopy,
+  ClipboardPaste,
   Copy,
   Film,
   GripVertical,
   Mic,
   Music2,
+  Play,
   Redo2,
   Scissors,
   SmilePlus,
@@ -41,8 +44,12 @@ interface TimelineProps {
   canUndo: boolean;
   canRedo: boolean;
   onSelect: (item: SelectedItem | null) => void;
-  onSeek: (time: number) => void;
+  onSeek: (time: number, continuePlay?: boolean) => void;
   onSplitAtPlayhead: () => void;
+  onCopySelected: () => void;
+  onPasteAtTime: (atTime?: number) => void;
+  canPaste: boolean;
+  pasteLabel: string | null;
   onDuplicateSelected: () => void;
   onDeleteSelected: () => void;
   onUndo: () => void;
@@ -70,6 +77,10 @@ export default function Timeline({
   onSelect,
   onSeek,
   onSplitAtPlayhead,
+  onCopySelected,
+  onPasteAtTime,
+  canPaste,
+  pasteLabel,
   onDuplicateSelected,
   onDeleteSelected,
   onUndo,
@@ -91,6 +102,12 @@ export default function Timeline({
   const [draggingClipId, setDraggingClipId] = useState<string | null>(null);
   const [dropInsertIdx, setDropInsertIdx] = useState<number | null>(null);
   const [viewportWidth, setViewportWidth] = useState(920);
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    time: number;
+    item: SelectedItem | null;
+  } | null>(null);
   const trackAreaRef = useRef<HTMLDivElement>(null);
 
   const { slots, totalDuration: videoEnd } = computeTimelineLayout(project.clips);
@@ -158,16 +175,57 @@ export default function Timeline({
     }
   };
 
-  const seekFromClientX = (clientX: number) => {
+  // Close right-click menu on outside click, escape, or resize
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", close);
+    };
+  }, [ctxMenu]);
+
+  const timeFromClientX = (clientX: number) => {
     const el = trackAreaRef.current;
-    if (!el) return;
+    if (!el) return 0;
     const rect = el.getBoundingClientRect();
     const x = clientX - rect.left + el.scrollLeft;
-    const t = Math.max(0, Math.min(contentEnd, x / Math.max(0.1, pxPerSec)));
-    onSeek(t);
+    return Math.max(0, Math.min(contentEnd, x / Math.max(0.1, pxPerSec)));
+  };
+
+  const seekFromClientX = (clientX: number) => {
+    onSeek(timeFromClientX(clientX));
+  };
+
+  // Click empty space on any track row to jump playhead right there and continue preview
+  const handleTrackBackgroundPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || e.target !== e.currentTarget) return;
+    seekFromClientX(e.clientX);
+  };
+
+  const openContextMenu = (e: React.MouseEvent, item: SelectedItem | null) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const t = timeFromClientX(e.clientX);
+    if (item) {
+      onSelect(item);
+    } else {
+      onSeek(t);
+    }
+    const clampedX = Math.min(window.innerWidth - 200, Math.max(8, e.clientX));
+    const clampedY = Math.min(window.innerHeight - 230, Math.max(8, e.clientY));
+    setCtxMenu({ x: clampedX, y: clampedY, time: t, item });
   };
 
   const startScrub = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     seekFromClientX(e.clientX);
     const onMove = (ev: PointerEvent) => {
@@ -435,13 +493,41 @@ export default function Timeline({
           </button>
 
           <button
+            onClick={onCopySelected}
+            disabled={!selected}
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium text-[#CBD5E1] hover:bg-[#202532] disabled:opacity-35 transition-colors"
+            title="Copy selected GIF, music, voiceover, caption, or clip (Ctrl+C)"
+          >
+            <ClipboardCopy className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Copy</span>
+          </button>
+
+          <button
+            onClick={() => onPasteAtTime()}
+            disabled={!canPaste}
+            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium transition-colors disabled:opacity-35 ${
+              canPaste
+                ? "text-[#2DD4BF] hover:bg-[#14B8A6]/15"
+                : "text-[#CBD5E1] hover:bg-[#202532]"
+            }`}
+            title={
+              pasteLabel
+                ? `Paste ${pasteLabel} at playhead (Ctrl+V)`
+                : "Paste copied item at playhead (Ctrl+V)"
+            }
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Paste</span>
+          </button>
+
+          <button
             onClick={onDuplicateSelected}
             disabled={!selected}
             className="inline-flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium text-[#CBD5E1] hover:bg-[#202532] disabled:opacity-35 transition-colors"
             title="Duplicate selected"
           >
             <Copy className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Duplicate</span>
+            <span className="hidden lg:inline">Duplicate</span>
           </button>
 
           <button
@@ -561,19 +647,24 @@ export default function Timeline({
               ))}
             </div>
 
-            {/* Stickers / GIF / Meme Track — drag bar to move, drag edges to stretch duration */}
-            <div className="h-9 relative border-b border-[#1A1D26]">
+            {/* Stickers / GIF / Meme Track — click empty space to seek, drag bar to move, right-click to copy/paste */}
+            <div
+              onPointerDown={handleTrackBackgroundPointerDown}
+              onContextMenu={(e) => openContextMenu(e, null)}
+              className="h-9 relative border-b border-[#1A1D26] cursor-pointer"
+            >
               {(project.stickers || []).map((stk) => {
                 const isSel = selected?.type === "sticker" && selected.id === stk.id;
                 return (
                   <div
                     key={stk.id}
                     onPointerDown={(e) => startDragSticker(e, stk)}
+                    onContextMenu={(e) => openContextMenu(e, { type: "sticker", id: stk.id })}
                     style={{
                       left: stk.startTime * pxPerSec,
                       width: Math.max(44, stk.duration * pxPerSec),
                     }}
-                    title="Drag bar to move · Drag left/right edge to stretch GIF duration"
+                    title="Drag bar to move · Right-click to Copy/Paste · Drag edges to stretch GIF"
                     className={`group absolute top-1 bottom-1 rounded-md px-2.5 flex items-center justify-between gap-1.5 cursor-grab active:cursor-grabbing overflow-hidden ${
                       isSel
                         ? "bg-[#E11D48]/85 ring-2 ring-[#FDA4AF] text-white z-10"
@@ -603,19 +694,24 @@ export default function Timeline({
               })}
             </div>
 
-            {/* Text / Caption Track — drag bar to move, drag edges to resize */}
-            <div className="h-9 relative border-b border-[#1A1D26]">
+            {/* Text / Caption Track — click empty space to seek, right-click to copy/paste */}
+            <div
+              onPointerDown={handleTrackBackgroundPointerDown}
+              onContextMenu={(e) => openContextMenu(e, null)}
+              className="h-9 relative border-b border-[#1A1D26] cursor-pointer"
+            >
               {project.texts.map((txt) => {
                 const isSel = selected?.type === "text" && selected.id === txt.id;
                 return (
                   <div
                     key={txt.id}
                     onPointerDown={(e) => startDragText(e, txt)}
+                    onContextMenu={(e) => openContextMenu(e, { type: "text", id: txt.id })}
                     style={{
                       left: txt.startTime * pxPerSec,
                       width: Math.max(38, txt.duration * pxPerSec),
                     }}
-                    title="Drag bar to move · Drag edges to resize caption timing"
+                    title="Drag bar to move · Right-click to Copy/Paste · Drag edges to resize"
                     className={`group absolute top-1.5 bottom-1.5 rounded-md px-2.5 flex items-center cursor-grab active:cursor-grabbing overflow-hidden transition-shadow ${
                       isSel
                         ? "bg-[#7C3AED]/85 ring-2 ring-[#C4B5FD] text-white z-10"
@@ -696,7 +792,9 @@ export default function Timeline({
                 setDraggingClipId(null);
                 setDropInsertIdx(null);
               }}
-              className={`h-14 relative border-b border-[#1A1D26] transition-colors ${
+              onPointerDown={handleTrackBackgroundPointerDown}
+              onContextMenu={(e) => openContextMenu(e, null)}
+              className={`h-14 relative border-b border-[#1A1D26] transition-colors cursor-pointer ${
                 dropInsertIdx !== null ? "bg-[#14B8A6]/8" : ""
               }`}
             >
@@ -754,6 +852,7 @@ export default function Timeline({
                       setDropInsertIdx(null);
                     }}
                     onClick={() => onSelect({ type: "clip", id: clip.id })}
+                    onContextMenu={(e) => openContextMenu(e, { type: "clip", id: clip.id })}
                     style={{
                       left: start * pxPerSec,
                       width,
@@ -863,8 +962,12 @@ export default function Timeline({
               })}
             </div>
 
-            {/* Voiceover Track */}
-            <div className="h-11 relative border-b border-[#1A1D26]">
+            {/* Voiceover Track — click empty space to seek, right-click to copy/paste */}
+            <div
+              onPointerDown={handleTrackBackgroundPointerDown}
+              onContextMenu={(e) => openContextMenu(e, null)}
+              className="h-11 relative border-b border-[#1A1D26] cursor-pointer"
+            >
               {voiceovers.map((clip) => {
                 const dur = Math.max(0.4, clip.trimEnd - clip.trimStart);
                 const isSel = selected?.type === "audio" && selected.id === clip.id;
@@ -873,6 +976,8 @@ export default function Timeline({
                   <div
                     key={clip.id}
                     onPointerDown={(e) => startDragAudio(e, clip)}
+                    onContextMenu={(e) => openContextMenu(e, { type: "audio", id: clip.id })}
+                    title="Drag to move · Right-click to Copy/Paste voiceover"
                     style={{
                       left: clip.startTime * pxPerSec,
                       width: Math.max(48, dur * pxPerSec),
@@ -915,8 +1020,12 @@ export default function Timeline({
               })}
             </div>
 
-            {/* Background Music Track */}
-            <div className="h-11 relative">
+            {/* Background Music Track — click empty space to seek, right-click to copy/paste */}
+            <div
+              onPointerDown={handleTrackBackgroundPointerDown}
+              onContextMenu={(e) => openContextMenu(e, null)}
+              className="h-11 relative cursor-pointer"
+            >
               {musicClips.map((clip) => {
                 const dur = Math.max(0.4, clip.trimEnd - clip.trimStart);
                 const isSel = selected?.type === "audio" && selected.id === clip.id;
@@ -925,6 +1034,8 @@ export default function Timeline({
                   <div
                     key={clip.id}
                     onPointerDown={(e) => startDragAudio(e, clip)}
+                    onContextMenu={(e) => openContextMenu(e, { type: "audio", id: clip.id })}
+                    title="Drag to move · Right-click to Copy/Paste music"
                     style={{
                       left: clip.startTime * pxPerSec,
                       width: Math.max(48, dur * pxPerSec),
@@ -989,6 +1100,87 @@ export default function Timeline({
           </div>
         </div>
       </div>
+
+      {/* Right-click context menu for Copy / Paste / Playhead Jump */}
+      {ctxMenu && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          className="fixed z-50 w-48 rounded-lg bg-[#151821] border border-[#2C3346] shadow-2xl py-1 text-[12px] text-[#E2E8F0]"
+        >
+          <button
+            onClick={() => {
+              onSeek(ctxMenu.time, true);
+              setCtxMenu(null);
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[#1E2433] text-left"
+          >
+            <Play className="w-3.5 h-3.5 text-[#14B8A6]" />
+            Play from {formatDurationShort(ctxMenu.time)}
+          </button>
+
+          {ctxMenu.item && (
+            <>
+              <button
+                onClick={() => {
+                  onCopySelected();
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#1E2433] text-left"
+              >
+                <span className="flex items-center gap-2">
+                  <ClipboardCopy className="w-3.5 h-3.5 text-[#CBD5E1]" />
+                  Copy
+                </span>
+                <span className="text-[10px] font-mono text-[#64748B]">Ctrl+C</span>
+              </button>
+              <button
+                onClick={() => {
+                  onDuplicateSelected();
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-[#1E2433] text-left"
+              >
+                <Copy className="w-3.5 h-3.5 text-[#CBD5E1]" />
+                Duplicate
+              </button>
+            </>
+          )}
+
+          <button
+            disabled={!canPaste}
+            onClick={() => {
+              onPasteAtTime(ctxMenu.time);
+              setCtxMenu(null);
+            }}
+            className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-[#1E2433] disabled:opacity-40 text-left"
+          >
+            <span className="flex items-center gap-2 truncate">
+              <ClipboardPaste className="w-3.5 h-3.5 text-[#2DD4BF] shrink-0" />
+              <span className="truncate">
+                Paste {formatDurationShort(ctxMenu.time)}
+              </span>
+            </span>
+            <span className="text-[10px] font-mono text-[#64748B] shrink-0">Ctrl+V</span>
+          </button>
+
+          {ctxMenu.item && (
+            <>
+              <div className="my-1 border-t border-[#242A3A]" />
+              <button
+                onClick={() => {
+                  onDeleteSelected();
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 flex items-center gap-2 text-[#FCA5A5] hover:bg-[#4C1D24]/60 text-left"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </section>
   );
 }

@@ -37,6 +37,7 @@ import {
   loadProjects,
   saveActiveProjectId,
   saveCustomTemplates,
+  formatTimecode,
   saveMediaBlob,
   saveProjects,
 } from "./lib/storage";
@@ -119,6 +120,13 @@ export default function App() {
   });
 
   const [toast, setToast] = useState<{ msg: string; tone: "ok" | "error" } | null>(null);
+  const [timelineClipboard, setTimelineClipboard] = useState<
+    | { type: "sticker"; label: string; data: StickerOverlay }
+    | { type: "text"; label: string; data: TextOverlay }
+    | { type: "audio"; label: string; data: AudioClip }
+    | { type: "clip"; label: string; data: TimelineClip }
+    | null
+  >(null);
   const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
   const [cacheVersion, setCacheVersion] = useState(0);
   const [storageUsage, setStorageUsage] = useState({ count: 0, bytes: 0 });
@@ -575,11 +583,18 @@ export default function App() {
   }, [isPlaying, totalDuration, loop, syncAudioElements, syncVideoElements]);
 
   const handleSeek = useCallback(
-    (time: number) => {
+    (time: number, continuePlay?: boolean) => {
       const clamped = Math.max(0, Math.min(totalDuration, time));
+      const shouldPlay = continuePlay !== undefined ? continuePlay : isPlaying;
+      currentTimeRef.current = clamped;
+      playLastTsRef.current = null;
       setCurrentTime(clamped);
-      syncAudioElements(clamped, isPlaying);
-      syncVideoElements(clamped, isPlaying);
+      syncAudioElements(clamped, shouldPlay);
+      syncVideoElements(clamped, shouldPlay);
+      setCacheVersion((v) => v + 1);
+      if (continuePlay && !isPlaying) {
+        setIsPlaying(true);
+      }
     },
     [totalDuration, isPlaying, syncAudioElements, syncVideoElements]
   );
@@ -1285,6 +1300,147 @@ export default function App() {
     notify("Duplicated item");
   }, [selected, mutateProject, notify]);
 
+  const handleCopySelected = useCallback(() => {
+    if (!selected) {
+      notify("Select a GIF, caption, voiceover, music, or clip to copy", "error");
+      return;
+    }
+    const current =
+      projectsRef.current.find((p) => p.id === activeProjectId) || projectsRef.current[0];
+    if (!current) return;
+
+    if (selected.type === "sticker") {
+      const s = (current.stickers || []).find((x) => x.id === selected.id);
+      if (!s) return;
+      setTimelineClipboard({ type: "sticker", label: `GIF "${s.label}"`, data: { ...s } });
+      notify(`Copied GIF "${s.label}" — click anywhere & press Paste (Ctrl+V)`);
+      return;
+    }
+    if (selected.type === "text") {
+      const t = current.texts.find((x) => x.id === selected.id);
+      if (!t) return;
+      setTimelineClipboard({
+        type: "text",
+        label: "Caption",
+        data: { ...t, words: t.words ? t.words.map((w) => ({ ...w })) : undefined },
+      });
+      notify("Copied caption — click anywhere & press Paste (Ctrl+V)");
+      return;
+    }
+    if (selected.type === "audio") {
+      const a = current.audioClips.find((x) => x.id === selected.id);
+      if (!a) return;
+      const trackLabel = a.track === "music" ? "Music" : "Voice";
+      setTimelineClipboard({
+        type: "audio",
+        label: `${trackLabel} "${a.name}"`,
+        data: {
+          ...a,
+          waveform: a.waveform ? [...a.waveform] : undefined,
+          voiceFx: a.voiceFx ? { ...a.voiceFx } : undefined,
+        },
+      });
+      notify(`Copied ${trackLabel} "${a.name}" — click anywhere & press Paste (Ctrl+V)`);
+      return;
+    }
+    const c = current.clips.find((x) => x.id === selected.id);
+    if (!c) return;
+    setTimelineClipboard({
+      type: "clip",
+      label: `Clip "${c.name}"`,
+      data: {
+        ...c,
+        filters: { ...c.filters },
+        chromaKey: { ...c.chromaKey },
+        voiceFx: c.voiceFx ? { ...c.voiceFx } : undefined,
+      },
+    });
+    notify(`Copied clip "${c.name}" — press Paste (Ctrl+V)`);
+  }, [selected, activeProjectId, notify]);
+
+  const handlePasteAtTime = useCallback(
+    (atTime?: number) => {
+      if (!timelineClipboard) {
+        notify("Nothing copied yet — select a GIF, music, voice, or clip and press Copy", "error");
+        return;
+      }
+      const targetTime = Math.max(
+        0,
+        Number((atTime !== undefined ? atTime : currentTimeRef.current).toFixed(2))
+      );
+
+      if (timelineClipboard.type === "sticker") {
+        const newId = `stk-${Math.random().toString(36).slice(2, 9)}`;
+        const copy: StickerOverlay = {
+          ...timelineClipboard.data,
+          id: newId,
+          startTime: targetTime,
+        };
+        mutateProject((p) => ({ ...p, stickers: [...(p.stickers || []), copy] }));
+        setSelected({ type: "sticker", id: newId });
+        notify(`Pasted ${timelineClipboard.label} at ${formatTimecode(targetTime)}`);
+        return;
+      }
+
+      if (timelineClipboard.type === "text") {
+        const newId = `txt-${Math.random().toString(36).slice(2, 9)}`;
+        const copy: TextOverlay = {
+          ...timelineClipboard.data,
+          id: newId,
+          startTime: targetTime,
+          words: timelineClipboard.data.words
+            ? timelineClipboard.data.words.map((w) => ({ ...w }))
+            : undefined,
+        };
+        mutateProject((p) => ({ ...p, texts: [...p.texts, copy] }));
+        setSelected({ type: "text", id: newId });
+        notify(`Pasted caption at ${formatTimecode(targetTime)}`);
+        return;
+      }
+
+      if (timelineClipboard.type === "audio") {
+        const newId = `aclip-${Math.random().toString(36).slice(2, 9)}`;
+        const copy: AudioClip = {
+          ...timelineClipboard.data,
+          id: newId,
+          startTime: targetTime,
+          waveform: timelineClipboard.data.waveform
+            ? [...timelineClipboard.data.waveform]
+            : undefined,
+          voiceFx: timelineClipboard.data.voiceFx
+            ? { ...timelineClipboard.data.voiceFx }
+            : undefined,
+        };
+        mutateProject((p) => ({ ...p, audioClips: [...p.audioClips, copy] }));
+        setSelected({ type: "audio", id: newId });
+        notify(`Pasted ${timelineClipboard.label} at ${formatTimecode(targetTime)}`);
+        return;
+      }
+
+      const newId = `clip-${Math.random().toString(36).slice(2, 9)}`;
+      const copy: TimelineClip = {
+        ...timelineClipboard.data,
+        id: newId,
+        filters: { ...timelineClipboard.data.filters },
+        chromaKey: { ...timelineClipboard.data.chromaKey },
+        voiceFx: timelineClipboard.data.voiceFx
+          ? { ...timelineClipboard.data.voiceFx }
+          : undefined,
+      };
+      mutateProject((p) => {
+        const selIdx =
+          selected?.type === "clip" ? p.clips.findIndex((c) => c.id === selected.id) : -1;
+        const insertIdx = selIdx >= 0 ? selIdx + 1 : p.clips.length;
+        const next = [...p.clips];
+        next.splice(insertIdx, 0, copy);
+        return { ...p, clips: next };
+      });
+      setSelected({ type: "clip", id: newId });
+      notify(`Pasted ${timelineClipboard.label}`);
+    },
+    [timelineClipboard, selected, mutateProject, notify]
+  );
+
   const handleMoveClip = (clipId: string, dir: -1 | 1) => {
     mutateProject((p) => {
       const idx = p.clips.findIndex((c) => c.id === clipId);
@@ -1537,6 +1693,12 @@ export default function App() {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        handleCopySelected();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        handlePasteAtTime();
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         handleSeek(currentTimeRef.current - 0.25);
@@ -1552,6 +1714,8 @@ export default function App() {
     exportModal,
     handleSplitAtPlayhead,
     handleDeleteSelected,
+    handleCopySelected,
+    handlePasteAtTime,
     handleUndo,
     handleRedo,
     handleSeek,
@@ -1684,6 +1848,10 @@ export default function App() {
             onSelect={setSelected}
             onSeek={handleSeek}
             onSplitAtPlayhead={handleSplitAtPlayhead}
+            onCopySelected={handleCopySelected}
+            onPasteAtTime={handlePasteAtTime}
+            canPaste={Boolean(timelineClipboard)}
+            pasteLabel={timelineClipboard?.label || null}
             onDuplicateSelected={handleDuplicateSelected}
             onDeleteSelected={handleDeleteSelected}
             onUndo={handleUndo}
