@@ -758,15 +758,22 @@ export default function App() {
 
   const handleReplaceCaptions = (
     captions: Array<{ text: string; start: number; end: number }>,
-    preset: CaptionStylePreset
+    preset: CaptionStylePreset,
+    options?: { wordHighlight?: boolean; highlightColor?: string }
   ) => {
+    const useHighlight = options?.wordHighlight ?? true;
     const nextTexts: TextOverlay[] = captions.map((c) =>
       createTextOverlay(
         c.text,
         Math.max(0, Number(c.start.toFixed(2))),
         Math.max(0.6, Number((c.end - c.start).toFixed(2))),
         "caption",
-        preset
+        preset,
+        {
+          animation: useHighlight ? "karaoke" : "pop",
+          wordHighlight: useHighlight,
+          ...(options?.highlightColor ? { highlightColor: options.highlightColor } : {}),
+        }
       )
     );
     mutateProject((p) => ({

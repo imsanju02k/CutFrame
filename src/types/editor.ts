@@ -127,6 +127,12 @@ export interface AudioClip {
   voiceFx?: AudioEnhancement;
 }
 
+export interface WordTiming {
+  text: string;
+  start: number; // relative to overlay startTime (seconds)
+  end: number;   // relative to overlay startTime (seconds)
+}
+
 export interface TextOverlay {
   id: string;
   text: string;
@@ -144,6 +150,8 @@ export interface TextOverlay {
   animation: TextAnimation;
   stylePreset: CaptionStylePreset;
   align: "left" | "center" | "right";
+  wordHighlight?: boolean; // highlights the exact spoken word with a pop pill
+  words?: WordTiming[];    // optional exact per-word timings
 }
 
 export type StickerPresetId =

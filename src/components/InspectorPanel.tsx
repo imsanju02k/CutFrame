@@ -405,6 +405,23 @@ export default function InspectorPanel({
               </label>
             </div>
 
+            <label className="flex items-center justify-between gap-2 rounded-lg bg-[#0D0E12] border border-[#242938] px-3 py-2 cursor-pointer select-none">
+              <span className="text-[11px] font-medium text-[#E2E8F0]">
+                Highlight Spoken Word (Karaoke)
+              </span>
+              <input
+                type="checkbox"
+                checked={selectedText.animation === "karaoke" || Boolean(selectedText.wordHighlight)}
+                onChange={(e) =>
+                  onUpdateText(selectedText.id, {
+                    wordHighlight: e.target.checked,
+                    animation: e.target.checked ? "karaoke" : "fade",
+                  })
+                }
+                className="accent-[#14B8A6] w-4 h-4"
+              />
+            </label>
+
             <div className="grid grid-cols-2 gap-2 border-t border-[#20242E] pt-3">
               <label className="space-y-1">
                 <span className="text-[11px] text-[#94A3B8]">Start (s)</span>
@@ -708,18 +725,33 @@ export default function InspectorPanel({
                 <span className="text-[11px] text-[#94A3B8]">Duration (s)</span>
                 <input
                   type="number"
-                  min={0.5}
+                  min={0.4}
                   step={0.1}
                   value={Number(selectedSticker.duration.toFixed(1))}
                   onChange={(e) =>
                     onUpdateSticker(selectedSticker.id, {
-                      duration: Math.max(0.5, Number(e.target.value) || 1),
+                      duration: Math.max(0.4, Number(e.target.value) || 1),
                     })
                   }
                   className="w-full rounded-lg bg-[#0D0E12] border border-[#262A36] px-2 py-1.5 text-[12px] font-mono tabular-nums text-white outline-none"
                 />
               </label>
             </div>
+            <button
+              onClick={() => {
+                const videoTotal = project.clips.reduce(
+                  (sum, c) => sum + Math.max(0.5, (c.trimEnd - c.trimStart) / (c.speed || 1)),
+                  0
+                );
+                onUpdateSticker(selectedSticker.id, {
+                  startTime: 0,
+                  duration: Math.max(1, Number(videoTotal.toFixed(2))),
+                });
+              }}
+              className="w-full py-1.5 px-3 rounded-lg bg-[#191C25] hover:bg-[#232836] border border-[#2A2F3D] text-[11px] font-semibold text-[#FDA4AF] transition-colors"
+            >
+              Stretch GIF Across Full Video
+            </button>
           </>
         )}
 

@@ -60,7 +60,11 @@ interface AssetSidebarProps {
     startTime?: number
   ) => Promise<void>;
   onAddText: (kind: "title" | "caption", preset: CaptionStylePreset, text?: string) => void;
-  onReplaceCaptions: (captions: Array<{ text: string; start: number; end: number }>, preset: CaptionStylePreset) => void;
+  onReplaceCaptions: (
+    captions: Array<{ text: string; start: number; end: number }>,
+    preset: CaptionStylePreset,
+    options?: { wordHighlight?: boolean; highlightColor?: string }
+  ) => void;
   onAddSticker: (presetId: StickerPresetId) => void;
   onUploadCustomSticker: (files: FileList | null) => Promise<void>;
   onUpdateClip: (clipId: string, patch: Partial<TimelineClip>) => void;
@@ -126,9 +130,13 @@ export default function AssetSidebar({
 
   // Auto-Captions state
   const [captionPreset, setCaptionPreset] = useState<CaptionStylePreset>("bold-creator");
+  const [captionWordHighlight, setCaptionWordHighlight] = useState(true);
+  const [captionHighlightColor, setCaptionHighlightColor] = useState("#FACC15");
   const [captionScript, setCaptionScript] = useState("");
   const [captionSourceAssetId, setCaptionSourceAssetId] = useState<string>("");
   const [captionLoading, setCaptionLoading] = useState(false);
+  const [isDictating, setIsDictating] = useState(false);
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
   // AI Effects state
   const [effectPrompt, setEffectPrompt] = useState("");
@@ -274,8 +282,127 @@ export default function AssetSidebar({
     }
   };
 
+  const buildLocalTimedCaptions = (
+    rawText: string,
+    totalDuration: number,
+    startOffset = 0
+  ): Array<{ text: string; start: number; end: number }> => {
+    const words = rawText.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return [];
+    const chunkSize = 4;
+    const chunks: string[] = [];
+    for (let i = 0; i < words.length; i += chunkSize) {
+      chunks.push(words.slice(i, i + chunkSize).join(" "));
+    }
+    const safeTotal = Math.max(chunks.length * 1.4, totalDuration);
+    const totalWords = words.length;
+    let cursor = startOffset;
+    return chunks.map((chunk) => {
+      const count = chunk.split(/\s+/).length;
+      const dur = Math.max(1.1, (count / totalWords) * safeTotal);
+      const start = Number(cursor.toFixed(2));
+      const end = Number((cursor + dur).toFixed(2));
+      cursor += dur;
+      return { text: chunk, start, end };
+    });
+  };
+
+  const toggleMicDictation = () => {
+    if (isDictating) {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      setIsDictating(false);
+      return;
+    }
+
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+
+    const Rec = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!Rec) {
+      onNotify("Live mic dictation requires Chrome, Edge, or Safari.", "error");
+      return;
+    }
+
+    try {
+      const rec = new Rec();
+      rec.continuous = true;
+      rec.interimResults = false;
+      rec.lang = "en-US";
+      const captured: string[] = [];
+
+      rec.onresult = (ev) => {
+        for (let i = 0; i < ev.results.length; i++) {
+          const r = ev.results[i];
+          if (r.isFinal && r[0]?.transcript) {
+            const phrase = r[0].transcript.trim();
+            if (phrase && !captured.includes(phrase)) {
+              captured.push(phrase);
+              setCaptionScript(captured.join(" "));
+            }
+          }
+        }
+      };
+
+      rec.onerror = () => {
+        setIsDictating(false);
+        onNotify("Mic dictation stopped.", "error");
+      };
+
+      rec.onend = () => {
+        setIsDictating(false);
+        if (captured.length > 0) {
+          const totalDur = Math.max(
+            4,
+            project.clips.reduce((sum, c) => sum + (c.trimEnd - c.trimStart) / (c.speed || 1), 0)
+          );
+          const timed = buildLocalTimedCaptions(captured.join(" "), Math.min(totalDur, captured.length * 4), playhead);
+          onReplaceCaptions(timed, captionPreset, {
+            wordHighlight: captionWordHighlight,
+            highlightColor: captionHighlightColor,
+          });
+          onNotify(`Added ${timed.length} spoken-word highlighted captions`);
+        }
+      };
+
+      recognitionRef.current = rec;
+      rec.start();
+      setIsDictating(true);
+      onNotify("Listening… speak now, then tap Stop to generate captions");
+    } catch {
+      onNotify("Could not start microphone dictation", "error");
+    }
+  };
+
   const handleGenerateCaptions = async (mode: "audio" | "script") => {
     setCaptionLoading(true);
+    const captionOpts = {
+      wordHighlight: captionWordHighlight,
+      highlightColor: captionHighlightColor,
+    };
     try {
       if (mode === "audio") {
         const asset = audioAssets.find((a) => a.id === captionSourceAssetId) || audioAssets[0];
@@ -296,8 +423,8 @@ export default function AssetSidebar({
           }),
         });
         const data = await parseApiResponse<{ captions?: Array<{ text: string; start: number; end: number }> }>(resp);
-        onReplaceCaptions(data.captions || [], captionPreset);
-        onNotify(`Generated ${(data.captions || []).length} auto-captions from audio`);
+        onReplaceCaptions(data.captions || [], captionPreset, captionOpts);
+        onNotify(`Generated ${(data.captions || []).length} word-highlighted captions from audio`);
       } else {
         const text =
           captionScript.trim() ||
@@ -307,18 +434,25 @@ export default function AssetSidebar({
           4,
           project.clips.reduce((sum, c) => sum + (c.trimEnd - c.trimStart) / (c.speed || 1), 0)
         );
-        const resp = await fetch("/api/ai/transcribe", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            scriptText: text,
-            duration: totalDur,
-            startOffset: 0,
-          }),
-        });
-        const data = await parseApiResponse<{ captions?: Array<{ text: string; start: number; end: number }> }>(resp);
-        onReplaceCaptions(data.captions || [], captionPreset);
-        onNotify(`Timed ${(data.captions || []).length} captions across timeline`);
+        try {
+          const resp = await fetch("/api/ai/transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              scriptText: text,
+              duration: totalDur,
+              startOffset: 0,
+            }),
+          });
+          const data = await parseApiResponse<{ captions?: Array<{ text: string; start: number; end: number }> }>(resp);
+          onReplaceCaptions(data.captions || [], captionPreset, captionOpts);
+          onNotify(`Timed ${(data.captions || []).length} highlighted captions across timeline`);
+        } catch {
+          // Graceful local chunking on static hosting (GitHub Pages) where /api isn't present
+          const localTimed = buildLocalTimedCaptions(text, totalDur, 0);
+          onReplaceCaptions(localTimed, captionPreset, captionOpts);
+          onNotify(`Generated ${localTimed.length} word-highlighted captions locally`);
+        }
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Auto-captioning failed", "error");
@@ -761,6 +895,72 @@ export default function AssetSidebar({
                   Add Caption
                 </button>
               </div>
+
+              {/* Spoken-Word (Karaoke) Highlight controls */}
+              <div className="rounded-xl bg-[#0F1218] border border-[#242A38] p-3 space-y-2.5">
+                <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
+                  <div>
+                    <span className="text-[11px] font-semibold text-white block">
+                      Highlight Spoken Word
+                    </span>
+                    <span className="text-[10px] text-[#64748B]">
+                      Pops each word as it is spoken
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={captionWordHighlight}
+                    onChange={(e) => setCaptionWordHighlight(e.target.checked)}
+                    className="accent-[#14B8A6] w-4 h-4"
+                  />
+                </label>
+                {captionWordHighlight && (
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    {["#FACC15", "#14B8A6", "#F43F5E", "#22C55E", "#A78BFA"].map((c) => (
+                      <button
+                        key={c}
+                        onClick={() => setCaptionHighlightColor(c)}
+                        style={{ backgroundColor: c }}
+                        className={`w-6 h-6 rounded-md transition-transform ${
+                          captionHighlightColor === c
+                            ? "ring-2 ring-white scale-105"
+                            : "opacity-75 hover:opacity-100"
+                        }`}
+                        title={`Highlight color ${c}`}
+                      />
+                    ))}
+                    <input
+                      type="color"
+                      value={captionHighlightColor}
+                      onChange={(e) => setCaptionHighlightColor(e.target.value)}
+                      className="w-6 h-6 rounded bg-transparent border border-[#2E3446] cursor-pointer"
+                      title="Custom highlight color"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Live Mic Auto-Captions (works directly in browser + GitHub Pages) */}
+              <button
+                onClick={toggleMicDictation}
+                className={`w-full py-2 px-3 rounded-lg text-[12px] font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                  isDictating
+                    ? "bg-[#DC2626] hover:bg-[#EF4444] text-white"
+                    : "bg-[#14B8A6] hover:bg-[#2DD4BF] text-[#041412]"
+                }`}
+              >
+                {isDictating ? (
+                  <>
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    Stop & Generate Captions
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-3.5 h-3.5 stroke-[2.5]" />
+                    Speak Live Auto-Captions
+                  </>
+                )}
+              </button>
 
               <div className="border-t border-[#20242E] pt-3.5 space-y-2.5">
                 <span className="text-[11px] font-medium text-[#94A3B8] block">

@@ -212,6 +212,76 @@ export default function Timeline({
     window.addEventListener("pointerup", onUp);
   };
 
+  const startTrimSticker = (
+    e: React.PointerEvent,
+    stk: StickerOverlay,
+    side: "left" | "right"
+  ) => {
+    e.stopPropagation();
+    onSelect({ type: "sticker", id: stk.id });
+    const startX = e.clientX;
+    const origStart = stk.startTime;
+    const origDur = stk.duration;
+    const origEnd = origStart + origDur;
+
+    const onMove = (ev: PointerEvent) => {
+      const dt = (ev.clientX - startX) / pxPerSec;
+      if (side === "left") {
+        const nextStart = Math.max(0, Math.min(origEnd - 0.4, origStart + dt));
+        onUpdateSticker(stk.id, {
+          startTime: Number(nextStart.toFixed(2)),
+          duration: Number((origEnd - nextStart).toFixed(2)),
+        });
+      } else {
+        const nextDur = Math.max(0.4, origDur + dt);
+        onUpdateSticker(stk.id, {
+          duration: Number(nextDur.toFixed(2)),
+        });
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const startTrimText = (
+    e: React.PointerEvent,
+    txt: TextOverlay,
+    side: "left" | "right"
+  ) => {
+    e.stopPropagation();
+    onSelect({ type: "text", id: txt.id });
+    const startX = e.clientX;
+    const origStart = txt.startTime;
+    const origDur = txt.duration;
+    const origEnd = origStart + origDur;
+
+    const onMove = (ev: PointerEvent) => {
+      const dt = (ev.clientX - startX) / pxPerSec;
+      if (side === "left") {
+        const nextStart = Math.max(0, Math.min(origEnd - 0.4, origStart + dt));
+        onUpdateText(txt.id, {
+          startTime: Number(nextStart.toFixed(2)),
+          duration: Number((origEnd - nextStart).toFixed(2)),
+        });
+      } else {
+        const nextDur = Math.max(0.4, origDur + dt);
+        onUpdateText(txt.id, {
+          duration: Number(nextDur.toFixed(2)),
+        });
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
   const voiceovers = project.audioClips.filter((c) => c.track === "voiceover");
   const musicClips = project.audioClips.filter((c) => c.track === "music");
   const rulerTicks: number[] = [];
@@ -364,7 +434,7 @@ export default function Timeline({
               ))}
             </div>
 
-            {/* Stickers / GIF / Meme Track */}
+            {/* Stickers / GIF / Meme Track — drag bar to move, drag edges to stretch duration */}
             <div className="h-9 relative border-b border-[#1A1D26]">
               {(project.stickers || []).map((stk) => {
                 const isSel = selected?.type === "sticker" && selected.id === stk.id;
@@ -376,21 +446,37 @@ export default function Timeline({
                       left: stk.startTime * pxPerSec,
                       width: Math.max(44, stk.duration * pxPerSec),
                     }}
-                    className={`absolute top-1 bottom-1 rounded-md px-2 flex items-center cursor-grab active:cursor-grabbing overflow-hidden ${
+                    title="Drag bar to move · Drag left/right edge to stretch GIF duration"
+                    className={`group absolute top-1 bottom-1 rounded-md px-2.5 flex items-center justify-between gap-1.5 cursor-grab active:cursor-grabbing overflow-hidden ${
                       isSel
-                        ? "bg-[#E11D48]/85 ring-2 ring-[#FDA4AF] text-white"
+                        ? "bg-[#E11D48]/85 ring-2 ring-[#FDA4AF] text-white z-10"
                         : "bg-[#BE123C]/45 hover:bg-[#BE123C]/65 border border-[#F43F5E]/55 text-[#FFE4E6]"
                     }`}
                   >
-                    <span className="text-[11px] font-medium truncate">
+                    <span className="text-[11px] font-medium truncate pointer-events-none">
                       {stk.label}
                     </span>
+                    <span className="text-[9px] font-mono tabular-nums opacity-80 shrink-0 pointer-events-none">
+                      {stk.duration >= 60 ? formatDurationShort(stk.duration) : `${stk.duration.toFixed(1)}s`}
+                    </span>
+
+                    {/* Left & Right edge handles to resize GIF duration */}
+                    <div
+                      onPointerDown={(e) => startTrimSticker(e, stk, "left")}
+                      className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-[#FDA4AF]/0 group-hover:bg-[#FDA4AF]/40 hover:!bg-[#FDA4AF] z-20 transition-colors"
+                      title="Drag left edge to adjust GIF start/length"
+                    />
+                    <div
+                      onPointerDown={(e) => startTrimSticker(e, stk, "right")}
+                      className="absolute right-0 top-0 bottom-0 w-2.5 cursor-ew-resize bg-[#FDA4AF]/0 group-hover:bg-[#FDA4AF]/45 hover:!bg-[#FDA4AF] z-20 transition-colors"
+                      title="Drag right edge to stretch GIF duration"
+                    />
                   </div>
                 );
               })}
             </div>
 
-            {/* Text / Caption Track */}
+            {/* Text / Caption Track — drag bar to move, drag edges to resize */}
             <div className="h-9 relative border-b border-[#1A1D26]">
               {project.texts.map((txt) => {
                 const isSel = selected?.type === "text" && selected.id === txt.id;
@@ -402,15 +488,27 @@ export default function Timeline({
                       left: txt.startTime * pxPerSec,
                       width: Math.max(38, txt.duration * pxPerSec),
                     }}
-                    className={`absolute top-1.5 bottom-1.5 rounded-md px-2 flex items-center cursor-grab active:cursor-grabbing overflow-hidden transition-shadow ${
+                    title="Drag bar to move · Drag edges to resize caption timing"
+                    className={`group absolute top-1.5 bottom-1.5 rounded-md px-2.5 flex items-center cursor-grab active:cursor-grabbing overflow-hidden transition-shadow ${
                       isSel
-                        ? "bg-[#7C3AED]/85 ring-2 ring-[#C4B5FD] text-white"
+                        ? "bg-[#7C3AED]/85 ring-2 ring-[#C4B5FD] text-white z-10"
                         : "bg-[#6D28D9]/45 hover:bg-[#6D28D9]/65 border border-[#8B5CF6]/50 text-[#EDE9FE]"
                     }`}
                   >
-                    <span className="text-[11px] font-medium truncate">
+                    <span className="text-[11px] font-medium truncate pointer-events-none">
                       {txt.text}
                     </span>
+
+                    <div
+                      onPointerDown={(e) => startTrimText(e, txt, "left")}
+                      className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-[#C4B5FD]/0 group-hover:bg-[#C4B5FD]/35 hover:!bg-[#C4B5FD] z-20 transition-colors"
+                      title="Drag left edge to adjust caption start"
+                    />
+                    <div
+                      onPointerDown={(e) => startTrimText(e, txt, "right")}
+                      className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-[#C4B5FD]/0 group-hover:bg-[#C4B5FD]/35 hover:!bg-[#C4B5FD] z-20 transition-colors"
+                      title="Drag right edge to adjust caption duration"
+                    />
                   </div>
                 );
               })}

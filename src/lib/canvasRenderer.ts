@@ -485,12 +485,42 @@ function drawTextOverlay(
     ctx.fill();
   }
 
-  // Determine highlighted word for karaoke mode
+  // Determine active spoken word using exact word timings when present, or length-weighted distribution
+  const highlightEnabled = overlay.animation === "karaoke" || Boolean(overlay.wordHighlight);
   const allWords = overlay.text.split(/\s+/).filter(Boolean);
-  const activeWordIdx =
-    overlay.animation === "karaoke"
-      ? Math.min(allWords.length - 1, Math.floor(progress * allWords.length))
-      : -1;
+  let activeWordIdx = -1;
+
+  if (highlightEnabled && allWords.length > 0) {
+    if (overlay.words && overlay.words.length === allWords.length) {
+      const found = overlay.words.findIndex(
+        (wt) => localTime >= wt.start && localTime <= wt.end
+      );
+      if (found >= 0) {
+        activeWordIdx = found;
+      } else {
+        activeWordIdx = localTime < overlay.words[0].start ? 0 : allWords.length - 1;
+      }
+    } else {
+      // Weight each word slightly by length so short words like "a"/"to" feel natural
+      const weights = allWords.map((w) => Math.max(2, w.replace(/[^a-zA-Z0-9]/g, "").length + 1));
+      const totalWeight = weights.reduce((a, b) => a + b, 0);
+      let cursorW = 0;
+      const targetW = progress * totalWeight;
+      activeWordIdx = allWords.length - 1;
+      for (let i = 0; i < weights.length; i++) {
+        cursorW += weights[i];
+        if (targetW < cursorW) {
+          activeWordIdx = i;
+          break;
+        }
+      }
+    }
+  }
+
+  // Pick crisp dark or light text inside the active word highlight pill
+  const [hr, hg, hb] = hexToRgb(overlay.highlightColor || "#14B8A6");
+  const highlightLum = (0.299 * hr + 0.587 * hg + 0.114 * hb) / 255;
+  const activeTextColor = highlightLum > 0.58 ? "#0B0D12" : "#FFFFFF";
 
   let globalWordCounter = 0;
 
@@ -501,18 +531,59 @@ function drawTextOverlay(
   lines.forEach((ln, lineIdx) => {
     const ly = -totalHeight / 2 + lineHeight * (lineIdx + 0.5);
 
-    if (overlay.animation === "karaoke" && overlay.align === "center") {
-      const lnWords = ln.split(" ");
+    if (highlightEnabled) {
+      const lnWords = ln.split(" ").filter(Boolean);
       const fullW = ctx.measureText(ln).width;
-      let cursorX = -fullW / 2;
       const spaceW = ctx.measureText(" ").width;
+      let cursorX =
+        overlay.align === "center"
+          ? -fullW / 2
+          : overlay.align === "right"
+          ? -fullW
+          : 0;
 
       ctx.textAlign = "left";
       lnWords.forEach((w) => {
         const isCurrent = globalWordCounter === activeWordIdx;
+        const isSpoken = globalWordCounter < activeWordIdx;
         const ww = ctx.measureText(w).width;
-        ctx.fillStyle = isCurrent ? overlay.highlightColor : overlay.color;
-        ctx.fillText(w, cursorX, ly);
+
+        if (isCurrent) {
+          const pillPadX = fontSize * 0.18;
+          const pillPadY = fontSize * 0.12;
+          const pillH = fontSize * 1.12 + pillPadY;
+          ctx.save();
+          ctx.shadowColor = hexToRgba(overlay.highlightColor || "#14B8A6", 0.5);
+          ctx.shadowBlur = fontSize * 0.28;
+          ctx.shadowOffsetY = 0;
+          ctx.fillStyle = overlay.highlightColor || "#14B8A6";
+          ctx.beginPath();
+          ctx.roundRect(
+            cursorX - pillPadX,
+            ly - pillH / 2,
+            ww + pillPadX * 2,
+            pillH,
+            fontSize * 0.18
+          );
+          ctx.fill();
+          ctx.restore();
+
+          ctx.save();
+          ctx.translate(cursorX + ww / 2, ly);
+          ctx.scale(1.06, 1.06);
+          ctx.textAlign = "center";
+          ctx.shadowColor = "transparent";
+          ctx.fillStyle = activeTextColor;
+          ctx.fillText(w, 0, 0);
+          ctx.restore();
+        } else {
+          ctx.save();
+          ctx.globalAlpha = isSpoken ? 1 : 0.72;
+          ctx.fillStyle = overlay.color;
+          ctx.fillText(w, cursorX, ly);
+          ctx.restore();
+        }
+
         cursorX += ww + spaceW;
         globalWordCounter++;
       });
