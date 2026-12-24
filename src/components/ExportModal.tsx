@@ -23,6 +23,7 @@ import {
 } from "../lib/canvasRenderer";
 import { exportProjectVideo } from "../lib/exportEngine";
 import { exportCaptionsSrt, exportProjectJson, formatBytes } from "../lib/storage";
+import { parseApiResponse } from "../lib/api";
 
 interface ExportModalProps {
   initialTab: "export" | "share";
@@ -166,9 +167,8 @@ export default function ExportModal({
           captions: project.texts.map((t) => t.text),
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Could not generate share copy");
-      setShareCopy(data as ShareCopyResult);
+      const data = await parseApiResponse<ShareCopyResult>(resp);
+      setShareCopy(data);
       onNotify("Social captions ready");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Share copy failed", "error");

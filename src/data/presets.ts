@@ -11,12 +11,18 @@ import {
   TimelineClip,
 } from "../types/editor";
 
+import deskImg from "../assets/images/tech_studio_desk_1798098101534.jpg";
+import laptopImg from "../assets/images/code_closeup_screen_1798098101036.jpg";
+import greenScreenImg from "../assets/images/creator_greenscreen_host_1798098103877.jpg";
+import cityImg from "../assets/images/neon_city_broll_1798098103480.jpg";
+import unboxImg from "../assets/images/minimal_gadget_unbox_1798098106826.jpg";
+
 export const BUILTIN_IMAGES = {
-  desk: "/src/assets/images/tech_studio_desk_1798098101534.jpg",
-  laptop: "/src/assets/images/code_closeup_screen_1798098101036.jpg",
-  greenscreen: "/src/assets/images/creator_greenscreen_host_1798098103877.jpg",
-  city: "/src/assets/images/neon_city_broll_1798098103480.jpg",
-  unbox: "/src/assets/images/minimal_gadget_unbox_1798098106826.jpg",
+  desk: deskImg,
+  laptop: laptopImg,
+  greenscreen: greenScreenImg,
+  city: cityImg,
+  unbox: unboxImg,
 };
 
 export const DEFAULT_FILTERS: FilterSettings = {

@@ -38,6 +38,7 @@ import {
 } from "../types/editor";
 import { base64ToBlob, blobToBase64, extractWaveformPeaks, generateBuiltInMusicWav, getAudioDurationFromBlob } from "../lib/audioEngine";
 import { exportCaptionsSrt, formatBytes, formatTimecode } from "../lib/storage";
+import { parseApiResponse } from "../lib/api";
 
 interface AssetSidebarProps {
   activeTab: SidebarTab;
@@ -193,8 +194,7 @@ export default function AssetSidebar({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: voScript, voice: voVoice, style: voStyle }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Voiceover generation failed");
+      const data = await parseApiResponse<{ audioBase64: string; mimeType?: string; voice: string }>(resp);
 
       const blob = base64ToBlob(data.audioBase64, data.mimeType || "audio/wav");
       const duration = await getAudioDurationFromBlob(blob);
@@ -283,8 +283,7 @@ export default function AssetSidebar({
             startOffset: matchingAudioClip?.startTime || 0,
           }),
         });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.error || "Transcription failed");
+        const data = await parseApiResponse<{ captions?: Array<{ text: string; start: number; end: number }> }>(resp);
         onReplaceCaptions(data.captions || [], captionPreset);
         onNotify(`Generated ${(data.captions || []).length} auto-captions from audio`);
       } else {
@@ -305,8 +304,7 @@ export default function AssetSidebar({
             startOffset: 0,
           }),
         });
-        const data = await resp.json();
-        if (!resp.ok) throw new Error(data.error || "Caption generation failed");
+        const data = await parseApiResponse<{ captions?: Array<{ text: string; start: number; end: number }> }>(resp);
         onReplaceCaptions(data.captions || [], captionPreset);
         onNotify(`Timed ${(data.captions || []).length} captions across timeline`);
       }
@@ -329,8 +327,7 @@ export default function AssetSidebar({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: effectPrompt }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "AI effect generation failed");
+      const data = await parseApiResponse<{ presetName: string; rationale: string; filters: FilterSettings; transition?: TransitionType }>(resp);
 
       onApplyFiltersAll(data.filters);
       if (data.transition) onApplyTransitionAll(data.transition);
@@ -366,9 +363,8 @@ export default function AssetSidebar({
           targetDuration: smartTargetSec,
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Smart cut failed");
-      setSmartResult(data as SmartCutResult);
+      const data = await parseApiResponse<SmartCutResult>(resp);
+      setSmartResult(data);
       onNotify("AI edit plan ready to review");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Smart cut failed", "error");

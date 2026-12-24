@@ -1,4 +1,4 @@
-name: Build and Deploy CutFrame
+name: Build and Deploy CutFrame to GitHub Pages
 
 on:
   push:
@@ -25,10 +25,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Type-check
         run: npm run lint
@@ -37,6 +41,16 @@ jobs:
         env:
           VITE_DEPLOY_TARGET: github-pages
         run: npm run build
+
+      - name: Prepare GitHub Pages SPA fallback
+        run: |
+          cp dist/index.html dist/404.html
+          touch dist/.nojekyll
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
