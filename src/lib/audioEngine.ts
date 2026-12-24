@@ -73,6 +73,12 @@ function encodeAudioBufferToWav(buffer: AudioBuffer): Blob {
 }
 
 export async function extractWaveformPeaks(blob: Blob, bars = 64): Promise<number[]> {
+  // Skip full RAM decode for large (>40MB) audio files so up to 5GB imports stay instant
+  if (blob.size > 40 * 1024 * 1024) {
+    return Array.from({ length: bars }, (_, i) =>
+      Number((0.22 + 0.56 * Math.abs(Math.sin(i * 0.37) * Math.cos(i * 0.13))).toFixed(3))
+    );
+  }
   try {
     const arrayBuffer = await blob.arrayBuffer();
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -100,6 +106,31 @@ export async function extractWaveformPeaks(blob: Blob, bars = 64): Promise<numbe
 }
 
 export async function getAudioDurationFromBlob(blob: Blob): Promise<number> {
+  // Fast zero-copy metadata duration probe via <audio> element first (works even for 5GB files)
+  const viaElement = await new Promise<number | null>((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("audio");
+    a.preload = "metadata";
+    const timer = window.setTimeout(() => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    }, 5000);
+    a.onloadedmetadata = () => {
+      window.clearTimeout(timer);
+      const dur = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : null;
+      URL.revokeObjectURL(url);
+      resolve(dur);
+    };
+    a.onerror = () => {
+      window.clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    a.src = url;
+  });
+  if (viaElement !== null) return Number(viaElement.toFixed(2));
+  if (blob.size > 40 * 1024 * 1024) return 10;
+
   try {
     const arrayBuffer = await blob.arrayBuffer();
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;

@@ -62,9 +62,32 @@ export interface MediaAsset {
   width?: number;
   height?: number;
   sizeBytes?: number;
+  isSessionOnly?: boolean; // true for >150MB zero-copy local files up to 5GB
   waveform?: number[]; // normalized 0..1 peaks for audio
   category?: "broll" | "greenscreen" | "music" | "voiceover" | "upload";
   createdAt: number;
+}
+
+export type VoicePresetId =
+  | "natural"
+  | "noise-cancel"
+  | "podcast"
+  | "studio-isolate"
+  | "deep-radio"
+  | "warm-tube"
+  | "bright-air"
+  | "echo-room"
+  | "telephone";
+
+export interface AudioEnhancement {
+  preset: VoicePresetId;
+  noiseReduction: number; // 0 - 100 (high-pass rumble + hiss low-pass + gate)
+  voiceIsolation: number; // 0 - 100 (presence boost + mud scoop)
+  deEsser: number; // 0 - 100 (6.5kHz sibilance cut)
+  compressor: number; // 0 - 100 (broadcast dynamics leveling)
+  pitchShift: number; // -6 to +6 semitones
+  echoAmount: number; // 0 - 100 (subtle delay/echo wetness)
+  autoDuckMusic: boolean; // duck music track during voiceover
 }
 
 export interface TimelineClip {
@@ -84,6 +107,7 @@ export interface TimelineClip {
   transitionDuration: number; // seconds
   filters: FilterSettings;
   chromaKey: ChromaKeySettings;
+  voiceFx?: AudioEnhancement;
 }
 
 export interface AudioClip {
@@ -100,6 +124,7 @@ export interface AudioClip {
   fadeOut: number; // seconds
   muted: boolean;
   waveform?: number[];
+  voiceFx?: AudioEnhancement;
 }
 
 export interface TextOverlay {

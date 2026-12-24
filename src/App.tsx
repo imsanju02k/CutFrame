@@ -25,6 +25,10 @@ import {
   createTextOverlay,
 } from "./data/presets";
 import {
+  INDEXEDDB_PERSIST_LIMIT_BYTES,
+  MAX_MEDIA_FILE_BYTES,
+  classifyMediaFile,
+  formatBytes,
   getMediaStorageUsage,
   loadActiveProjectId,
   loadCustomTemplates,
@@ -40,6 +44,14 @@ import {
   computeTimelineLayout,
   getProjectDuration,
 } from "./lib/canvasRenderer";
+import {
+  VoiceFxNodes,
+  applyVoiceFxParams,
+  createVoiceFxNodes,
+  hasActiveVoiceFx,
+  semitonesToRate,
+} from "./lib/voiceFx";
+import { extractWaveformPeaks, getAudioDurationFromBlob } from "./lib/audioEngine";
 import TopBar from "./components/TopBar";
 import AssetSidebar from "./components/AssetSidebar";
 import PreviewCanvas from "./components/PreviewCanvas";
@@ -54,14 +66,21 @@ function readVideoDuration(url: string): Promise<{ duration: number; w: number; 
     const v = document.createElement("video");
     v.preload = "metadata";
     v.muted = true;
+    const timer = window.setTimeout(() => {
+      resolve({ duration: 10, w: 1920, h: 1080 });
+    }, 6000);
     v.onloadedmetadata = () => {
+      window.clearTimeout(timer);
       resolve({
-        duration: Math.max(1, Number((v.duration || 5).toFixed(2))),
-        w: v.videoWidth || 1280,
-        h: v.videoHeight || 720,
+        duration: Math.max(1, Number((Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 10).toFixed(2))),
+        w: v.videoWidth || 1920,
+        h: v.videoHeight || 1080,
       });
     };
-    v.onerror = () => resolve({ duration: 5, w: 1280, h: 720 });
+    v.onerror = () => {
+      window.clearTimeout(timer);
+      resolve({ duration: 10, w: 1920, h: 1080 });
+    };
     v.src = url;
   });
 }
@@ -124,6 +143,9 @@ export default function App() {
     videos: new Map(),
   });
   const audioElsRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioGraphRef = useRef<Map<string, VoiceFxNodes>>(new Map());
+  const videoGraphRef = useRef<Map<string, VoiceFxNodes>>(new Map());
   const playLastTsRef = useRef<number | null>(null);
   const currentTimeRef = useRef(currentTime);
   currentTimeRef.current = currentTime;
@@ -260,7 +282,21 @@ export default function App() {
     });
   }, [project, activeProjectId]);
 
-  // Sync audio playback during timeline play
+  // Helper to get or initialize shared AudioContext for live noise-cancellation preview
+  const getAudioCtx = useCallback(() => {
+    if (!audioCtxRef.current) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      audioCtxRef.current = new AudioCtx();
+    }
+    if (audioCtxRef.current.state === "suspended") {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    return audioCtxRef.current;
+  }, []);
+
+  // Sync audio playback during timeline play with live Web Audio DSP voice FX + music auto-ducking
   const syncAudioElements = useCallback(
     (t: number, playing: boolean) => {
       const els = audioElsRef.current;
@@ -269,8 +305,17 @@ export default function App() {
         if (!activeIds.has(id)) {
           el.pause();
           els.delete(id);
+          audioGraphRef.current.delete(id);
         }
       }
+
+      // Check whether any unmuted voiceover clip requesting auto-duck is currently playing
+      const isVoiceActive = project.audioClips.some((c) => {
+        if (c.track !== "voiceover" || c.muted) return false;
+        if (c.voiceFx && c.voiceFx.autoDuckMusic === false) return false;
+        const dur = Math.max(0.2, c.trimEnd - c.trimStart);
+        return t >= c.startTime && t < c.startTime + dur;
+      });
 
       project.audioClips.forEach((clip) => {
         const asset = assetMap.get(clip.assetId);
@@ -279,14 +324,17 @@ export default function App() {
         if (!el) {
           el = new Audio(asset.url);
           el.preload = "auto";
+          el.crossOrigin = "anonymous";
           els.set(clip.id, el);
         }
         const dur = Math.max(0.2, clip.trimEnd - clip.trimStart);
         const inRange = t >= clip.startTime && t < clip.startTime + dur;
-        const desiredTime = clip.trimStart + (t - clip.startTime);
+        const pitchRate = clip.voiceFx?.pitchShift ? semitonesToRate(clip.voiceFx.pitchShift) : 1;
+        el.playbackRate = pitchRate;
+        const desiredTime = clip.trimStart + (t - clip.startTime) * pitchRate;
 
         if (playing && inRange && !clip.muted && !masterMuted) {
-          // Compute fade gain envelope
+          // Compute fade gain envelope + auto-ducking on music
           const local = t - clip.startTime;
           let vol = clip.volume;
           if (clip.fadeIn > 0 && local < clip.fadeIn) {
@@ -295,9 +343,38 @@ export default function App() {
           if (clip.fadeOut > 0 && local > dur - clip.fadeOut) {
             vol *= Math.max(0, (dur - local) / clip.fadeOut);
           }
-          el.volume = Math.max(0, Math.min(1, vol));
-          if (Math.abs(el.currentTime - desiredTime) > 0.25) {
-            el.currentTime = desiredTime;
+          if (clip.track === "music" && isVoiceActive) {
+            vol *= 0.3;
+          }
+
+          // Wire Web Audio DSP rack on demand when user applies voice FX / noise cancellation
+          let fxNodes = audioGraphRef.current.get(clip.id);
+          if (!fxNodes && hasActiveVoiceFx(clip.voiceFx)) {
+            try {
+              const ctx = getAudioCtx();
+              const src = ctx.createMediaElementSource(el);
+              fxNodes = createVoiceFxNodes(ctx);
+              src.connect(fxNodes.input);
+              fxNodes.output.connect(ctx.destination);
+              audioGraphRef.current.set(clip.id, fxNodes);
+            } catch {
+              // Fall back cleanly to direct element volume if browser blocks routing
+            }
+          }
+
+          if (fxNodes) {
+            el.volume = 1;
+            applyVoiceFxParams(fxNodes, clip.voiceFx, Math.max(0, Math.min(1, vol)));
+          } else {
+            el.volume = Math.max(0, Math.min(1, vol));
+          }
+
+          if (Math.abs(el.currentTime - desiredTime) > 0.3) {
+            try {
+              el.currentTime = desiredTime;
+            } catch {
+              // ignore seek race
+            }
           }
           if (el.paused) el.play().catch(() => {});
         } else {
@@ -305,23 +382,51 @@ export default function App() {
         }
       });
     },
-    [project.audioClips, assetMap, masterMuted]
+    [project.audioClips, assetMap, masterMuted, getAudioCtx]
   );
 
-  // Sync video element frame time
+  // Sync video element frame time + live voice FX DSP on video audio
   const syncVideoElements = useCallback(
     (t: number, playing: boolean) => {
       const { slots } = computeTimelineLayout(project.clips);
       const activeSlot = slots.find((s) => t >= s.start && t < s.end);
       for (const [assetId, vid] of mediaCacheRef.current.videos.entries()) {
         if (activeSlot && activeSlot.clip.assetId === assetId) {
+          const pitchRate = activeSlot.clip.voiceFx?.pitchShift
+            ? semitonesToRate(activeSlot.clip.voiceFx.pitchShift)
+            : 1;
           const desired =
             activeSlot.clip.trimStart +
             (t - activeSlot.start) * (activeSlot.clip.speed || 1);
           vid.muted = masterMuted || activeSlot.clip.muted;
-          vid.volume = Math.max(0, Math.min(1, activeSlot.clip.volume));
-          vid.playbackRate = activeSlot.clip.speed || 1;
-          if (Math.abs(vid.currentTime - desired) > (playing ? 0.3 : 0.08)) {
+          vid.playbackRate = (activeSlot.clip.speed || 1) * pitchRate;
+
+          let fxNodes = videoGraphRef.current.get(assetId);
+          if (!fxNodes && playing && hasActiveVoiceFx(activeSlot.clip.voiceFx)) {
+            try {
+              const ctx = getAudioCtx();
+              const src = ctx.createMediaElementSource(vid);
+              fxNodes = createVoiceFxNodes(ctx);
+              src.connect(fxNodes.input);
+              fxNodes.output.connect(ctx.destination);
+              videoGraphRef.current.set(assetId, fxNodes);
+            } catch {
+              // fall back to raw element audio
+            }
+          }
+
+          if (fxNodes) {
+            vid.volume = 1;
+            applyVoiceFxParams(
+              fxNodes,
+              activeSlot.clip.voiceFx,
+              Math.max(0, Math.min(1, activeSlot.clip.volume))
+            );
+          } else {
+            vid.volume = Math.max(0, Math.min(1, activeSlot.clip.volume));
+          }
+
+          if (Math.abs(vid.currentTime - desired) > (playing ? 0.35 : 0.08)) {
             try {
               vid.currentTime = desired;
             } catch {
@@ -335,7 +440,7 @@ export default function App() {
         }
       }
     },
-    [project.clips, masterMuted]
+    [project.clips, masterMuted, getAudioCtx]
   );
 
   // Master rAF playback loop
@@ -382,26 +487,59 @@ export default function App() {
     [totalDuration, isPlaying, syncAudioElements, syncVideoElements]
   );
 
-  // Actions
+  // Actions — zero-copy fast import up to 5 GB (fixes 500MB+ IndexedDB quota stalls!)
   const handleUploadMedia = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const imported: MediaAsset[] = [];
+    let skippedOversize = 0;
+    let skippedUnsupported = 0;
+    let largeCount = 0;
 
     for (const file of Array.from(files)) {
-      const id = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const isVideo = file.type.startsWith("video/");
-      const isImage = file.type.startsWith("image/");
-      if (!isVideo && !isImage) continue;
+      if (file.size > MAX_MEDIA_FILE_BYTES) {
+        skippedOversize++;
+        continue;
+      }
 
-      const blobKey = `blob-${id}`;
-      await saveMediaBlob(blobKey, file);
+      const kind = classifyMediaFile(file);
+      if (!kind) {
+        skippedUnsupported++;
+        continue;
+      }
+
+      // If user drops an audio file into the Media pane, route it directly to music track
+      if (kind === "audio") {
+        try {
+          const dur = await getAudioDurationFromBlob(file);
+          const peaks = await extractWaveformPeaks(file, 64);
+          await handleAddAudioAssetAndClip(
+            file,
+            file.name.replace(/\.[^.]+$/, ""),
+            "music",
+            dur,
+            peaks,
+            "local",
+            0
+          );
+        } catch {
+          notify(`Could not load audio "${file.name}"`, "error");
+        }
+        continue;
+      }
+
+      const id = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const isLarge = file.size > INDEXEDDB_PERSIST_LIMIT_BYTES;
+      const blobKey = isLarge ? undefined : `blob-${id}`;
+      if (isLarge) largeCount++;
+
+      // Create instant zero-copy ObjectURL (handles 500MB - 5GB immediately without RAM duplication)
       const url = URL.createObjectURL(file);
       setBlobUrls((prev) => ({ ...prev, [id]: url }));
 
       let duration = 4.5;
       let width = 1920;
       let height = 1080;
-      if (isVideo) {
+      if (kind === "video") {
         const meta = await readVideoDuration(url);
         duration = meta.duration;
         width = meta.w;
@@ -415,10 +553,11 @@ export default function App() {
       imported.push({
         id,
         name: file.name.replace(/\.[^.]+$/, ""),
-        kind: isVideo ? "video" : "image",
+        kind,
         source: "local",
         blobKey,
-        mimeType: file.type,
+        isSessionOnly: isLarge,
+        mimeType: file.type || (kind === "video" ? "video/mp4" : "image/png"),
         duration,
         width,
         height,
@@ -426,6 +565,24 @@ export default function App() {
         category: "upload",
         createdAt: Date.now(),
       });
+
+      // Persist smaller files (<=150MB) asynchronously in IndexedDB without blocking the UI
+      if (!isLarge && blobKey) {
+        saveMediaBlob(blobKey, file)
+          .then(() => refreshStorageStats())
+          .catch(() => {
+            // Gracefully stay in zero-copy session mode if browser storage quota is full
+            mutateProject(
+              (p) => ({
+                ...p,
+                customAssets: p.customAssets.map((a) =>
+                  a.id === id ? { ...a, isSessionOnly: true, blobKey: undefined } : a
+                ),
+              }),
+              false
+            );
+          });
+      }
     }
 
     if (imported.length > 0) {
@@ -440,8 +597,16 @@ export default function App() {
         customAssets: [...p.customAssets, ...imported],
         clips: [...p.clips, ...visualClips],
       }));
-      await refreshStorageStats();
-      notify(`Imported ${imported.length} file${imported.length > 1 ? "s" : ""} locally`);
+      const totalSize = imported.reduce((sum, a) => sum + (a.sizeBytes || 0), 0);
+      notify(
+        largeCount > 0
+          ? `Loaded ${imported.length} file${imported.length > 1 ? "s" : ""} (${formatBytes(totalSize)}) in instant zero-copy mode`
+          : `Imported ${imported.length} file${imported.length > 1 ? "s" : ""} (${formatBytes(totalSize)})`
+      );
+    } else if (skippedOversize > 0) {
+      notify("File exceeds the 5 GB limit. Trim or compress under 5 GB.", "error");
+    } else if (skippedUnsupported > 0) {
+      notify("Unsupported format. Use MP4, MOV, MKV, WebM, AVI, JPG, PNG, or MP3/WAV.", "error");
     }
   };
 
@@ -463,10 +628,15 @@ export default function App() {
     startTime = 0
   ) => {
     const id = `audio-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const blobKey = `blob-${id}`;
-    await saveMediaBlob(blobKey, blob);
+    const isLarge = blob.size > INDEXEDDB_PERSIST_LIMIT_BYTES;
+    const blobKey = isLarge ? undefined : `blob-${id}`;
     const url = URL.createObjectURL(blob);
     setBlobUrls((prev) => ({ ...prev, [id]: url }));
+    if (!isLarge && blobKey) {
+      saveMediaBlob(blobKey, blob)
+        .then(() => refreshStorageStats())
+        .catch(() => {});
+    }
 
     const asset: MediaAsset = {
       id,
@@ -1061,6 +1231,7 @@ export default function App() {
 
             <InspectorPanel
               project={project}
+              assets={assetMap}
               selectedClip={selectedClip}
               selectedText={selectedText}
               selectedAudio={selectedAudio}
@@ -1071,6 +1242,7 @@ export default function App() {
               onUpdateSticker={handleUpdateSticker}
               onDeleteSelected={handleDeleteSelected}
               onUpdateProject={(patch) => mutateProject((p) => ({ ...p, ...patch }))}
+              onNotify={notify}
             />
           </div>
 

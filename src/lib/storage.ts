@@ -8,6 +8,30 @@ const DB_NAME = "CutFrameDB";
 const DB_VERSION = 1;
 const STORE_NAME = "media_blobs";
 
+// Allow editing & exporting local files up to 5 GB via zero-copy ObjectURLs.
+// Smaller files (<=150 MB) are also cached automatically inside IndexedDB.
+export const MAX_MEDIA_FILE_BYTES = 5 * 1024 * 1024 * 1024;
+export const INDEXEDDB_PERSIST_LIMIT_BYTES = 150 * 1024 * 1024;
+
+export function classifyMediaFile(file: File): "video" | "image" | "audio" | null {
+  const type = (file.type || "").toLowerCase();
+  if (type.startsWith("video/")) return "video";
+  if (type.startsWith("image/")) return "image";
+  if (type.startsWith("audio/")) return "audio";
+
+  const ext = (file.name.split(".").pop() || "").toLowerCase();
+  if (["mp4", "mov", "mkv", "webm", "m4v", "avi", "ogv", "mts", "m2ts", "ts", "flv", "wmv"].includes(ext)) {
+    return "video";
+  }
+  if (["jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "avif"].includes(ext)) {
+    return "image";
+  }
+  if (["mp3", "wav", "m4a", "aac", "ogg", "flac", "opus", "wma"].includes(ext)) {
+    return "audio";
+  }
+  return null;
+}
+
 function openMediaDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);

@@ -37,7 +37,7 @@ import {
   TransitionType,
 } from "../types/editor";
 import { base64ToBlob, blobToBase64, extractWaveformPeaks, generateBuiltInMusicWav, getAudioDurationFromBlob } from "../lib/audioEngine";
-import { exportCaptionsSrt, formatBytes, formatTimecode } from "../lib/storage";
+import { exportCaptionsSrt, formatBytes, formatTimecode, MAX_MEDIA_FILE_BYTES } from "../lib/storage";
 import { parseApiResponse } from "../lib/api";
 
 interface AssetSidebarProps {
@@ -103,6 +103,7 @@ export default function AssetSidebar({
   const musicInputRef = useRef<HTMLInputElement>(null);
   const stickerInputRef = useRef<HTMLInputElement>(null);
   const [stickerFilter, setStickerFilter] = useState<"all" | "cta" | "meme">("all");
+  const [isDraggingMedia, setIsDraggingMedia] = useState(false);
 
   // Audio / Voiceover state
   const [generatingMusicId, setGeneratingMusicId] = useState<string | null>(null);
@@ -164,6 +165,10 @@ export default function AssetSidebar({
   const handleUploadAudioFile = async (files: FileList | null) => {
     if (!files || !files[0]) return;
     const file = files[0];
+    if (file.size > MAX_MEDIA_FILE_BYTES) {
+      onNotify("File exceeds the 5 GB limit.", "error");
+      return;
+    }
     try {
       const duration = await getAudioDurationFromBlob(file);
       const waveform = await extractWaveformPeaks(file, 64);
@@ -176,7 +181,11 @@ export default function AssetSidebar({
         "local",
         0
       );
-      onNotify(`Imported "${file.name}"`);
+      onNotify(
+        file.size > 150 * 1024 * 1024
+          ? `Loaded "${file.name}" (${formatBytes(file.size)}) in zero-copy session mode`
+          : `Imported "${file.name}"`
+      );
     } catch {
       onNotify("Could not import that audio file", "error");
     }
@@ -428,7 +437,7 @@ export default function AssetSidebar({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="video/*,image/*"
+                accept="video/*,image/*,audio/*,.mkv,.mov,.avi,.m4v,.ts,.mts,.flv,.wmv"
                 multiple
                 className="hidden"
                 onChange={(e) => {
@@ -438,14 +447,30 @@ export default function AssetSidebar({
               />
               <button
                 onClick={() => fileInputRef.current?.click()}
-                className="w-full py-4 px-3 rounded-xl border border-dashed border-[#303646] hover:border-[#14B8A6] bg-[#161922] hover:bg-[#19202B] transition-colors flex flex-col items-center gap-1.5 text-center"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingMedia(true);
+                }}
+                onDragLeave={() => setIsDraggingMedia(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDraggingMedia(false);
+                  if (e.dataTransfer.files?.length) {
+                    onUploadMedia(e.dataTransfer.files);
+                  }
+                }}
+                className={`w-full py-4 px-3 rounded-xl border border-dashed transition-colors flex flex-col items-center gap-1.5 text-center ${
+                  isDraggingMedia
+                    ? "border-[#14B8A6] bg-[#14B8A6]/15"
+                    : "border-[#303646] hover:border-[#14B8A6] bg-[#161922] hover:bg-[#19202B]"
+                }`}
               >
                 <Upload className="w-4 h-4 text-[#14B8A6]" />
                 <span className="text-[12px] font-semibold text-[#E2E8F0]">
-                  Import Video or Image
+                  Import or Drop Media (Up to 5 GB)
                 </span>
                 <span className="text-[11px] text-[#64748B]">
-                  MP4, WebM, MOV, JPG, PNG · Stored locally
+                  MP4, MOV, MKV, WebM, AVI, Audio · Zero-copy fast load
                 </span>
               </button>
 
@@ -501,6 +526,7 @@ export default function AssetSidebar({
                           {" · "}
                           {asset.duration.toFixed(1)}s
                           {asset.sizeBytes ? ` · ${formatBytes(asset.sizeBytes)}` : ""}
+                          {asset.isSessionOnly ? " · Session" : ""}
                         </p>
                       </div>
                     </div>

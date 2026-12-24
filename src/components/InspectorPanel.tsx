@@ -9,6 +9,7 @@ import {
   AudioClip,
   CaptionStylePreset,
   EditorProject,
+  MediaAsset,
   MotionPreset,
   StickerOverlay,
   TextAnimation,
@@ -16,9 +17,11 @@ import {
   TimelineClip,
   TransitionType,
 } from "../types/editor";
+import VoiceFxControls from "./VoiceFxControls";
 
 interface InspectorPanelProps {
   project: EditorProject;
+  assets: Map<string, MediaAsset>;
   selectedClip: TimelineClip | null;
   selectedText: TextOverlay | null;
   selectedAudio: AudioClip | null;
@@ -29,10 +32,12 @@ interface InspectorPanelProps {
   onUpdateSticker: (id: string, patch: Partial<StickerOverlay>) => void;
   onDeleteSelected: () => void;
   onUpdateProject: (patch: Partial<EditorProject>) => void;
+  onNotify?: (msg: string, tone?: "ok" | "error") => void;
 }
 
 export default function InspectorPanel({
   project,
+  assets,
   selectedClip,
   selectedText,
   selectedAudio,
@@ -43,6 +48,7 @@ export default function InspectorPanel({
   onUpdateSticker,
   onDeleteSelected,
   onUpdateProject,
+  onNotify,
 }: InspectorPanelProps) {
   return (
     <aside className="hidden lg:flex w-[274px] shrink-0 flex-col bg-[#12141A] border-l border-[#242833] h-full overflow-hidden">
@@ -228,6 +234,15 @@ export default function InspectorPanel({
                 </div>
               ))}
             </div>
+
+            {selectedClip.kind === "video" && (
+              <VoiceFxControls
+                value={selectedClip.voiceFx}
+                onChange={(voiceFx) => onUpdateClip(selectedClip.id, { voiceFx })}
+                labelName={selectedClip.name}
+                onNotify={onNotify}
+              />
+            )}
           </>
         )}
 
@@ -535,6 +550,17 @@ export default function InspectorPanel({
                 />
               </label>
             </div>
+
+            <VoiceFxControls
+              value={selectedAudio.voiceFx}
+              onChange={(voiceFx) => onUpdateAudio(selectedAudio.id, { voiceFx })}
+              audioUrl={assets.get(selectedAudio.assetId)?.url}
+              trimStart={selectedAudio.trimStart}
+              trimEnd={selectedAudio.trimEnd}
+              labelName={selectedAudio.name}
+              isMusic={selectedAudio.track === "music"}
+              onNotify={onNotify}
+            />
           </>
         )}
 

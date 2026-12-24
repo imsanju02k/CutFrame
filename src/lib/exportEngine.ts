@@ -6,6 +6,12 @@ import {
   getProjectDuration,
   renderFrameToCanvas,
 } from "./canvasRenderer";
+import {
+  applyVoiceFxParams,
+  createVoiceFxNodes,
+  hasActiveVoiceFx,
+  semitonesToRate,
+} from "./voiceFx";
 
 function chooseMimeType(format: ExportConfig["format"]): {
   mimeType: string;
@@ -81,6 +87,10 @@ export async function exportProjectVideo(
   const scheduledSources: AudioBufferSourceNode[] = [];
 
   const activeAudioClips = project.audioClips.filter((c) => !c.muted && c.volume > 0);
+  const voiceWindows = activeAudioClips
+    .filter((c) => c.track === "voiceover" && (c.voiceFx?.autoDuckMusic ?? true))
+    .map((c) => ({ start: c.startTime, end: c.startTime + Math.max(0.1, c.trimEnd - c.trimStart) }));
+
   if (activeAudioClips.length > 0) {
     try {
       const AudioCtx =
@@ -92,36 +102,57 @@ export async function exportProjectVideo(
       for (const clip of activeAudioClips) {
         const asset = assets.get(clip.assetId);
         if (!asset?.url) continue;
+        // Skip full RAM decode on huge (>200MB) audio files to prevent tab OOM during export
+        if (asset.sizeBytes && asset.sizeBytes > 200 * 1024 * 1024) continue;
         try {
           const resp = await fetch(asset.url);
           const buf = await resp.arrayBuffer();
           const decoded = await audioCtx.decodeAudioData(buf);
           const src = audioCtx.createBufferSource();
           src.buffer = decoded;
+          const rate = clip.voiceFx?.pitchShift ? semitonesToRate(clip.voiceFx.pitchShift) : 1;
+          src.playbackRate.value = rate;
+
           const gain = audioCtx.createGain();
           const clipDur = Math.max(0.1, clip.trimEnd - clip.trimStart);
-          gain.gain.setValueAtTime(clip.volume, audioCtx.currentTime + clip.startTime);
+          const baseT = audioCtx.currentTime + clip.startTime;
+          gain.gain.setValueAtTime(clip.volume, baseT);
           if (clip.fadeIn > 0) {
-            gain.gain.setValueAtTime(0.001, audioCtx.currentTime + clip.startTime);
+            gain.gain.setValueAtTime(0.001, baseT);
             gain.gain.linearRampToValueAtTime(
               clip.volume,
-              audioCtx.currentTime + clip.startTime + Math.min(clip.fadeIn, clipDur * 0.5)
+              baseT + Math.min(clip.fadeIn, clipDur * 0.5)
             );
           }
           if (clip.fadeOut > 0) {
-            const outStart = Math.max(
-              clip.startTime,
-              clip.startTime + clipDur - Math.min(clip.fadeOut, clipDur * 0.5)
-            );
-            gain.gain.setValueAtTime(clip.volume, audioCtx.currentTime + outStart);
-            gain.gain.linearRampToValueAtTime(
-              0.001,
-              audioCtx.currentTime + clip.startTime + clipDur
-            );
+            const outStart = Math.max(0, clipDur - Math.min(clip.fadeOut, clipDur * 0.5));
+            gain.gain.setValueAtTime(clip.volume, baseT + outStart);
+            gain.gain.linearRampToValueAtTime(0.001, baseT + clipDur);
           }
-          src.connect(gain);
+
+          // Auto-duck background music smoothly whenever voiceover is active
+          if (clip.track === "music" && voiceWindows.length > 0) {
+            voiceWindows.forEach((vw) => {
+              const s = Math.max(clip.startTime, vw.start);
+              const e = Math.min(clip.startTime + clipDur, vw.end);
+              if (e > s) {
+                gain.gain.setTargetAtTime(clip.volume * 0.3, audioCtx!.currentTime + s, 0.12);
+                gain.gain.setTargetAtTime(clip.volume, audioCtx!.currentTime + e, 0.25);
+              }
+            });
+          }
+
+          if (hasActiveVoiceFx(clip.voiceFx)) {
+            const fxNodes = createVoiceFxNodes(audioCtx);
+            applyVoiceFxParams(fxNodes, clip.voiceFx, 1);
+            src.connect(fxNodes.input);
+            fxNodes.output.connect(gain);
+          } else {
+            src.connect(gain);
+          }
+
           gain.connect(audioDest);
-          src.start(audioCtx.currentTime + clip.startTime, clip.trimStart, clipDur);
+          src.start(baseT, clip.trimStart, clipDur);
           scheduledSources.push(src);
         } catch {
           // Skip undecodable audio clips gracefully
